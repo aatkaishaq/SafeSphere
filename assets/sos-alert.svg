@@ -1,0 +1,6 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="118" height="118" viewBox="0 0 118 118" fill="none" xmlns="http://www.w3.org/2000/svg">
+<circle id="SOS alert circle" cx="59" cy="59" r="59" fill="#FFEDED"/>
+<path d="M59 25L91 82H27L59 25Z" fill="#D9353E"/>
+<path d="M59 43V62" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
+<circle cx="59" cy="72" r="3.5" fill="#FFFFFF"/>
+</svg>
