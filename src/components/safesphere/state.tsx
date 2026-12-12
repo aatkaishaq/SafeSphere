@@ -1,5 +1,27 @@
-import { createContext, useContext, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import type { User } from 'firebase/auth';
+
+import {
+  getFriendlyAuthError,
+  registerWithEmail,
+  resetPassword as sendPasswordReset,
+  signInWithEmail,
+  signOut as signOutFromFirebase,
+  subscribeToAuthState,
+} from '@/services/auth';
+import { createProfile, readProfile, updateProfile } from '@/services/profiles';
+import {
+  addTrustedContact,
+  listTrustedContacts,
+  removeTrustedContact,
+  updateTrustedContact,
+} from '@/services/contacts';
+import {
+  createJourney,
+  finishJourney as finishJourneyRecord,
+  type JourneyStartInput,
+} from '@/services/journeys';
 
 export type ThemeName = 'dark' | 'light' | 'pink';
 
@@ -43,11 +65,21 @@ export const themePalettes: Record<ThemeName, ThemePalette> = {
 };
 
 export type TrustedContact = {
+  id?: string;
   name: string;
   relationship: string;
   phone: string;
   email: string;
+  status: 'pending' | 'accepted';
+  contactUid?: string;
   photoUri?: string | null;
+};
+
+export type JourneyLocation = {
+  latitude: number;
+  longitude: number;
+  accuracy: number | null;
+  timestamp: number;
 };
 
 export type ContactInvitation = {
@@ -67,7 +99,12 @@ export type SharedJourney = {
   remaining: string;
   status: 'active' | 'completed';
   sosActive: boolean;
+  ownerUid?: string;
+  sharedWithUids?: string[];
+  latestLocation?: JourneyLocation | null;
   travellerPhotoUri?: string | null;
+  startedAt?: Date | null;
+  finishedAt?: Date | null;
 };
 
 export type ProfileInfo = {
@@ -83,12 +120,20 @@ type AlertPreferences = {
 };
 
 type DemoState = {
+  authUser: User | null;
+  authLoading: boolean;
+  registerAccount: (profile: ProfileInfo, password: string) => Promise<void>;
+  signIn: (email: string, password: string) => Promise<void>;
+  signOut: () => Promise<void>;
+  resetPassword: (email: string) => Promise<void>;
+  saveProfile: (profile: ProfileInfo) => Promise<void>;
   destination: string;
   setDestination: (value: string) => void;
   contacts: TrustedContact[];
-  addContact: (contact: TrustedContact) => void;
+  addContact: (contact: TrustedContact) => Promise<void>;
+  updateContact: (contactId: string, changes: Pick<TrustedContact, 'name' | 'relationship' | 'phone' | 'email'>) => Promise<void>;
+  removeContact: (contactId: string) => Promise<void>;
   profile: ProfileInfo;
-  setProfile: (profile: ProfileInfo) => void;
   alertPreferences: AlertPreferences;
   setAlertPreference: (key: keyof AlertPreferences, enabled: boolean) => void;
   pendingContact: TrustedContact | null;
@@ -104,7 +149,10 @@ type DemoState = {
   locationAllowed: boolean;
   setLocationAllowed: (value: boolean) => void;
   ownJourneyActive: boolean;
-  setOwnJourneyActive: (value: boolean) => void;
+  pendingJourney: JourneyStartInput | null;
+  setPendingJourney: (journey: JourneyStartInput | null) => void;
+  startJourney: (input: JourneyStartInput) => Promise<string>;
+  finishOwnJourney: (arrivedSafely: boolean) => Promise<void>;
   arrived: boolean;
   setArrived: (value: boolean) => void;
   theme: ThemeName;
@@ -115,15 +163,13 @@ type DemoState = {
 const DemoStateContext = createContext<DemoState | null>(null);
 
 export function SafeSphereProvider({ children }: { children: ReactNode }) {
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
   const [destination, setDestination] = useState('Packages Mall');
-  const [contacts, setContacts] = useState<TrustedContact[]>([
-    { name: 'Ammi', relationship: 'Primary contact', phone: '+92 3XX XXXXXXX', email: 'ammi@example.com' },
-    { name: 'Abu', relationship: 'Family', phone: '+92 3XX XXXXXXX', email: 'abu@example.com' },
-    { name: 'Sara Khan', relationship: 'Friend', phone: '+92 3XX XXXXXXX', email: 'sara@example.com' },
-  ]);
+  const [contacts, setContacts] = useState<TrustedContact[]>([]);
   const [profile, setProfile] = useState<ProfileInfo>({
-    name: 'Aatka Ishaq',
-    email: 'aatka@example.com',
+    name: '',
+    email: '',
     phone: '',
     photoUri: null,
   });
@@ -132,9 +178,7 @@ export function SafeSphereProvider({ children }: { children: ReactNode }) {
     sosAlerts: true,
   });
   const [pendingContact, setPendingContact] = useState<TrustedContact | null>(null);
-  const [incomingInvitations, setIncomingInvitations] = useState<ContactInvitation[]>([
-    { id: 'invite-hamza', name: 'Hamza Ali', relationship: 'Friend', email: 'hamza@example.com' },
-  ]);
+  const [incomingInvitations, setIncomingInvitations] = useState<ContactInvitation[]>([]);
   const [sharedContacts, setSharedContacts] = useState<ContactInvitation[]>([]);
   const [sharedJourneys, setSharedJourneys] = useState<SharedJourney[]>([
     {
@@ -151,17 +195,157 @@ export function SafeSphereProvider({ children }: { children: ReactNode }) {
   const [selectedSharedJourneyId, setSelectedSharedJourneyId] = useState('journey-sara');
   const [locationAllowed, setLocationAllowed] = useState(false);
   const [ownJourneyActive, setOwnJourneyActive] = useState(false);
+  const [ownJourneyId, setOwnJourneyId] = useState<string | null>(null);
+  const [pendingJourney, setPendingJourney] = useState<JourneyStartInput | null>(null);
   const [arrived, setArrived] = useState(false);
   const [theme, setTheme] = useState<ThemeName>('light');
+  const journeyStartRequest = useRef<Promise<string> | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeToAuthState(
+      async (user) => {
+        if (!active) return;
+        setAuthUser(user);
+        setOwnJourneyId(null);
+        setOwnJourneyActive(false);
+        setPendingJourney(null);
+        try {
+          const [savedProfile, savedContacts] = user
+            ? await Promise.all([readProfile(user.uid), listTrustedContacts(user.uid)])
+            : [null, [] as TrustedContact[]];
+          if (!active) return;
+          setContacts(savedContacts);
+          setProfile(savedProfile ?? {
+            name: user?.displayName ?? '',
+            email: user?.email ?? '',
+            phone: '',
+            photoUri: null,
+          });
+        } catch {
+          if (active) {
+            setContacts([]);
+            setProfile({
+              name: user?.displayName ?? '',
+              email: user?.email ?? '',
+              phone: '',
+              photoUri: null,
+            });
+          }
+        } finally {
+          if (active) setAuthLoading(false);
+        }
+      },
+      () => {
+        if (active) setAuthLoading(false);
+      },
+    );
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const registerAccount = useCallback(async (newProfile: ProfileInfo, password: string) => {
+    const credential = await registerWithEmail(newProfile.email, password);
+    try {
+      await createProfile(credential.user.uid, newProfile);
+      setAuthUser(credential.user);
+      setProfile(newProfile);
+    } catch (error) {
+      throw new Error(
+        `Your account was created, but your profile could not be saved. ${getFriendlyAuthError(error)} You can sign in and try again.`,
+      );
+    }
+  }, []);
+
+  const signIn = useCallback(async (email: string, password: string) => {
+    await signInWithEmail(email, password);
+  }, []);
+
+  const signOut = useCallback(async () => {
+    await signOutFromFirebase();
+    setAuthUser(null);
+    setProfile({ name: '', email: '', phone: '', photoUri: null });
+    setContacts([]);
+    setOwnJourneyId(null);
+    setOwnJourneyActive(false);
+    setPendingJourney(null);
+  }, []);
+
+  const resetPassword = useCallback((email: string) => sendPasswordReset(email), []);
+
+  const saveProfile = useCallback(async (nextProfile: ProfileInfo) => {
+    if (!authUser) throw new Error('Sign in to update your profile.');
+    await updateProfile(authUser.uid, nextProfile);
+    setProfile(nextProfile);
+  }, [authUser]);
+
+  const startJourney = useCallback((input: JourneyStartInput) => {
+    if (ownJourneyId && ownJourneyActive) return Promise.resolve(ownJourneyId);
+    if (journeyStartRequest.current) return journeyStartRequest.current;
+
+    const request = createJourney(input)
+      .then((journeyId) => {
+        setOwnJourneyId(journeyId);
+        setOwnJourneyActive(true);
+        return journeyId;
+      })
+      .finally(() => {
+        journeyStartRequest.current = null;
+      });
+    journeyStartRequest.current = request;
+    return request;
+  }, [ownJourneyActive, ownJourneyId]);
+
+  const finishOwnJourney = useCallback(async (arrivedSafely: boolean) => {
+    if (!ownJourneyId) throw new Error('There is no active journey to finish.');
+    await finishJourneyRecord(ownJourneyId);
+    setArrived(arrivedSafely);
+    setOwnJourneyActive(false);
+    setOwnJourneyId(null);
+  }, [ownJourneyId]);
+
+  const addContact = useCallback(async (contact: TrustedContact) => {
+    if (!authUser) throw new Error('Sign in to save trusted contacts.');
+    const id = await addTrustedContact(authUser.uid, contact);
+    setContacts((current) => [...current, { ...contact, id, status: 'pending' }]);
+  }, [authUser]);
+
+  const updateContact = useCallback(async (
+    contactId: string,
+    changes: Pick<TrustedContact, 'name' | 'relationship' | 'phone' | 'email'>,
+  ) => {
+    if (!authUser) throw new Error('Sign in to update trusted contacts.');
+    await updateTrustedContact(authUser.uid, contactId, changes);
+    setContacts((current) => current.map((contact) =>
+      contact.id === contactId ? { ...contact, ...changes } : contact,
+    ));
+  }, [authUser]);
+
+  const removeContact = useCallback(async (contactId: string) => {
+    if (!authUser) throw new Error('Sign in to remove trusted contacts.');
+    await removeTrustedContact(authUser.uid, contactId);
+    setContacts((current) => current.filter((contact) => contact.id !== contactId));
+  }, [authUser]);
 
   const value = useMemo(
     () => ({
+      authUser,
+      authLoading,
+      registerAccount,
+      signIn,
+      signOut,
+      resetPassword,
+      saveProfile,
       destination,
       setDestination,
       contacts,
-      addContact: (contact: TrustedContact) => setContacts((current) => [...current, contact]),
+      addContact,
+      updateContact,
+      removeContact,
       profile,
-      setProfile,
       alertPreferences,
       setAlertPreference: (key: keyof AlertPreferences, enabled: boolean) => {
         setAlertPreferences((current) => ({ ...current, [key]: enabled }));
@@ -188,14 +372,17 @@ export function SafeSphereProvider({ children }: { children: ReactNode }) {
       locationAllowed,
       setLocationAllowed,
       ownJourneyActive,
-      setOwnJourneyActive,
+      pendingJourney,
+      setPendingJourney,
+      startJourney,
+      finishOwnJourney,
       arrived,
       setArrived,
       theme,
       setTheme,
       palette: themePalettes[theme],
     }),
-    [destination, contacts, profile, alertPreferences, pendingContact, incomingInvitations, sharedContacts, sharedJourneys, selectedSharedJourneyId, locationAllowed, ownJourneyActive, arrived, theme]
+    [authUser, authLoading, registerAccount, signIn, signOut, resetPassword, saveProfile, addContact, updateContact, removeContact, destination, contacts, profile, alertPreferences, pendingContact, incomingInvitations, sharedContacts, sharedJourneys, selectedSharedJourneyId, locationAllowed, ownJourneyActive, pendingJourney, startJourney, finishOwnJourney, arrived, theme]
   );
 
   return <DemoStateContext.Provider value={value}>{children}</DemoStateContext.Provider>;

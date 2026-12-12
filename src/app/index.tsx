@@ -4,17 +4,22 @@ import { router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
+import { useSafeSphereDemo } from '@/components/safesphere/state';
 
 const NAVY = '#091321';
 
 export default function SplashScreen() {
+  const { authLoading, authUser } = useSafeSphereDemo();
+
   useEffect(() => {
+    if (authLoading) return;
+
     const timer = setTimeout(() => {
-      router.replace('/welcome');
+      router.replace(authUser ? '/home' : '/welcome');
     }, 1800);
 
     return () => clearTimeout(timer);
-  }, []);
+  }, [authLoading, authUser]);
 
   return (
     <View style={styles.screen}>
