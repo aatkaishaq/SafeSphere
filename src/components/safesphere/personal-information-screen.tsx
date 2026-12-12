@@ -5,14 +5,16 @@ import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeSphereDemo, type ThemePalette } from './state';
 import { BrandHeader, Field, goTo, Heading, PrimaryButton, ScreenPage, Surface } from './ui';
 import { UserAvatar } from './user-avatar';
+import { getFriendlyAuthError } from '@/services/auth';
 
 export function PersonalInformationScreen() {
-  const { palette, profile, setProfile } = useSafeSphereDemo();
+  const { palette, profile, saveProfile } = useSafeSphereDemo();
   const styles = useMemo(() => createStyles(palette), [palette]);
   const [name, setName] = useState(profile.name);
   const [email, setEmail] = useState(profile.email);
   const [phone, setPhone] = useState(profile.phone);
   const [photoUri, setPhotoUri] = useState(profile.photoUri);
+  const [busy, setBusy] = useState(false);
 
   const choosePhoto = async () => {
     try {
@@ -36,13 +38,20 @@ export function PersonalInformationScreen() {
     }
   };
 
-  const save = () => {
+  const save = async () => {
     if (!name.trim() || !email.trim()) {
       Alert.alert('Add your details', 'Your name and email address are required.');
       return;
     }
-    setProfile({ name: name.trim(), email: email.trim(), phone: phone.trim(), photoUri });
-    goTo('profile', true);
+    setBusy(true);
+    try {
+      await saveProfile({ name: name.trim(), email: email.trim(), phone: phone.trim(), photoUri });
+      goTo('profile', true);
+    } catch (error) {
+      Alert.alert('Could not save profile', getFriendlyAuthError(error));
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -77,8 +86,8 @@ export function PersonalInformationScreen() {
           <Field label="Phone number (optional)" placeholder="Add your phone number" value={phone} onChangeText={setPhone} keyboardType="phone-pad" />
         </View>
       </Surface>
-      <Text style={styles.note}>Your details and selected photo stay in this demo session only.</Text>
-      <PrimaryButton label="Save changes" onPress={save} />
+      <Text style={styles.note}>Your details are saved to your account. Your selected photo stays on this device.</Text>
+      <PrimaryButton label={busy ? 'Saving…' : 'Save changes'} disabled={busy} onPress={save} />
       <View style={styles.cancelSpacing}>
         <PrimaryButton label="Cancel" outline onPress={() => goTo('profile', true)} />
       </View>

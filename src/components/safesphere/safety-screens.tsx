@@ -14,9 +14,9 @@ export function TrustedContactsScreen() {
   return (
     <ScreenPage tabs activeTab="safety">
       <BrandHeader showProfileAction card />
-      <Heading title="Trusted contacts" subtitle="People who can follow your journey and receive SOS alerts." />
+      <Heading title="Trusted contacts" subtitle="Manage people you'd like to add to your safety circle." />
       <Surface style={styles.privacyBanner}>
-        <Text style={styles.bodyText}>Only people you approve can view a shared journey.</Text>
+        <Text style={styles.bodyText}>Pending contacts cannot view shared journeys. Saving a contact does not send an invitation.</Text>
       </Surface>
       {contacts.map((contact) => (
         <View key={contact.email || contact.name} style={styles.contactRow}>
@@ -25,7 +25,7 @@ export function TrustedContactsScreen() {
             <Text style={styles.cardTitle}>{contact.name}</Text>
             <Text style={styles.bodyMuted}>{contact.relationship} · {contact.phone}</Text>
           </View>
-          <Badge label="APPROVED" />
+          <Badge label={contact.status === 'accepted' ? 'ACCEPTED' : 'PENDING'} tone={contact.status === 'accepted' ? 'teal' : 'gray'} />
         </View>
       ))}
       <PrimaryButton label="＋  Add trusted contact" onPress={() => goTo('add-contact')} />
@@ -37,30 +37,45 @@ export function TrustedContactsScreen() {
 export function AddContactScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { setPendingContact } = useSafeSphereDemo();
+  const { addContact, setPendingContact } = useSafeSphereDemo();
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
-  const submit = () => {
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
     if (!name.trim() || (!phone.trim() && !email.trim())) {
       Alert.alert('Add contact details', 'Enter a name and either a phone number or email address.');
       return;
     }
-    const contact: TrustedContact = { name: name.trim(), relationship: 'Trusted contact', phone: phone.trim(), email: email.trim() };
-    setPendingContact(contact);
-    goTo('invitation');
+    const contact: TrustedContact = {
+      name: name.trim(),
+      relationship: 'Trusted contact',
+      phone: phone.trim(),
+      email: email.trim(),
+      status: 'pending',
+    };
+    setBusy(true);
+    try {
+      await addContact(contact);
+      setPendingContact(contact);
+      goTo('invitation');
+    } catch (error) {
+      Alert.alert('Could not save contact', error instanceof Error ? error.message : 'Please try again.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <ScreenPage>
       <BrandHeader />
-      <Heading title="Add trusted contact" subtitle="Invite someone you trust to follow your journeys." back />
+      <Heading title="Add trusted contact" subtitle="Save details for someone you'd like to invite later." back />
       <View style={styles.addForm}>
         <Field label="Full name" placeholder="Full name" value={name} onChangeText={setName} />
         <Field label="Phone number" placeholder="+92 3XX XXXXXXX" value={phone} onChangeText={setPhone} keyboardType="phone-pad" />
         <Field label="Email address" placeholder="name@example.com" value={email} onChangeText={setEmail} keyboardType="email-address" />
-        <PrimaryButton label="Send invitation" onPress={submit} />
-        <Text style={styles.privacyNote}>They must accept before they can view your journey.</Text>
+        <PrimaryButton label={busy ? 'Saving…' : 'Save contact'} disabled={busy} onPress={submit} />
+        <Text style={styles.privacyNote}>Saving these details does not send an email or SMS invitation or grant journey access.</Text>
       </View>
     </ScreenPage>
   );
@@ -79,7 +94,7 @@ export function InvitationScreen() {
       return (
         <ScreenPage>
           <BrandHeader back onBack={() => goTo('trusted-dashboard', true)} />
-          <Heading title="Invitation unavailable" subtitle="This invitation was already answered or is no longer available." />
+          <Heading title="Invitation unavailable" subtitle="This app does not send or receive real invitations." />
           <PrimaryButton label="Go to shared with me" onPress={() => goTo('trusted-dashboard', true)} />
         </ScreenPage>
       );
@@ -125,7 +140,7 @@ export function InvitationScreen() {
   return (
     <ScreenPage>
       <BrandHeader />
-      <Heading title="Invitation ready" subtitle={`Your invitation to ${name} has been prepared.`} />
+      <Heading title="Contact saved" subtitle={`${name} is saved as a pending contact.`} />
       <Surface style={styles.invitationCard}>
         <View style={styles.invitationIdentity}>
           <UserAvatar name={name} photoUri={pendingContact?.photoUri} size={48} />
@@ -135,7 +150,7 @@ export function InvitationScreen() {
           </View>
         </View>
       </Surface>
-      <Text style={styles.invitationCopy}>This is a frontend demo. No real message has been sent. In the connected version, they can accept or decline from their own device.</Text>
+      <Text style={styles.invitationCopy}>No real email or SMS invitation was sent. This contact remains pending and cannot view your journeys.</Text>
       <PrimaryButton
         label="Back to trusted contacts"
         tone="teal"
@@ -151,7 +166,32 @@ export function InvitationScreen() {
 export function LocationPermissionScreen({ returnTo = 'home' }: { returnTo?: string }) {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { setLocationAllowed, setOwnJourneyActive } = useSafeSphereDemo();
+  const { setLocationAllowed, pendingJourney, setPendingJourney, startJourney } = useSafeSphereDemo();
+  const [allowing, setAllowing] = useState(false);
+  const allowLocation = async () => {
+    if (allowing) return;
+    setAllowing(true);
+    try {
+      if (returnTo === 'active-journey') {
+        if (!pendingJourney) throw new Error('Plan a journey before starting location sharing.');
+        await startJourney(pendingJourney);
+        setPendingJourney(null);
+      }
+      setLocationAllowed(true);
+      Alert.alert(
+        'Demo location permission',
+        'Location permission is simulated in this screen demo.',
+        [{ text: 'Continue', onPress: () => goTo(returnTo, true) }]
+      );
+    } catch (error) {
+      Alert.alert(
+        'Unable to start journey',
+        error instanceof Error ? error.message : 'Please try again.',
+      );
+    } finally {
+      setAllowing(false);
+    }
+  };
   return (
     <ScreenPage>
       <BrandHeader />
@@ -162,18 +202,17 @@ export function LocationPermissionScreen({ returnTo = 'home' }: { returnTo?: str
         <Text style={styles.bodyMuted}>Your location is shared only with contacts you approve. You can stop sharing at any time.</Text>
       </Surface>
       <PrimaryButton
-        label="Allow location access"
+        label={allowing ? 'Starting journey…' : 'Allow location access'}
+        onPress={() => { void allowLocation(); }}
+        disabled={allowing}
+      />
+      <LinkButton
+        label="Not now"
         onPress={() => {
-          setLocationAllowed(true);
-          if (returnTo === 'active-journey') setOwnJourneyActive(true);
-          Alert.alert(
-            'Demo location permission',
-            'Location permission is simulated in this screen demo.',
-            [{ text: 'Continue', onPress: () => goTo(returnTo, true) }]
-          );
+          if (returnTo === 'active-journey') setPendingJourney(null);
+          goBack('home');
         }}
       />
-      <LinkButton label="Not now" onPress={() => goBack('home')} />
     </ScreenPage>
   );
 }
@@ -361,7 +400,7 @@ export function TrustedDashboardScreen() {
           </View>
         </Surface>
       )) : (
-        <Text style={styles.bodyMuted}>Accept an invitation to see who has added you to their safety circle.</Text>
+        <Text style={styles.bodyMuted}>Real invitations and account linking are not available in this app yet.</Text>
       )}
       <Surface style={styles.stayConnected}>
         <Text style={styles.cardTitle}>Your two-way safety circle</Text>
@@ -422,7 +461,23 @@ export function LiveMonitoringScreen() {
 export function RouteDeviationScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { setOwnJourneyActive, setArrived } = useSafeSphereDemo();
+  const { finishOwnJourney } = useSafeSphereDemo();
+  const [finishing, setFinishing] = useState(false);
+  const endJourney = async () => {
+    if (finishing) return;
+    setFinishing(true);
+    try {
+      await finishOwnJourney(false);
+      goTo('journey-complete', true);
+    } catch (error) {
+      Alert.alert(
+        'Unable to update journey',
+        error instanceof Error ? error.message : 'Please try again.',
+      );
+    } finally {
+      setFinishing(false);
+    }
+  };
   return (
     <ScreenPage>
       <BrandHeader />
@@ -434,14 +489,11 @@ export function RouteDeviationScreen() {
       <PrimaryButton label="Continue journey" tone="teal" onPress={() => goTo('active-journey', true)} />
       <View style={styles.buttonGap} />
       <PrimaryButton
-        label="End journey"
+        label={finishing ? 'Saving…' : 'End journey'}
         outline
         tone="red"
-        onPress={() => {
-          setOwnJourneyActive(false);
-          setArrived(false);
-          goTo('journey-complete', true);
-        }}
+        onPress={() => { void endJourney(); }}
+        disabled={finishing}
       />
     </ScreenPage>
   );

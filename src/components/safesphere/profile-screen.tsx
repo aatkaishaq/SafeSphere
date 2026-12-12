@@ -1,5 +1,5 @@
-import { useMemo } from 'react';
-import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useMemo, useState } from 'react';
+import { Alert, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useSafeSphereDemo, type ThemePalette } from './state';
 import { goTo, Heading, ScreenPage, Surface, BrandHeader } from './ui';
@@ -16,7 +16,36 @@ const settings = [
 export function ProfileScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { palette, profile } = useSafeSphereDemo();
+  const { palette, profile, signOut } = useSafeSphereDemo();
+  const [signingOut, setSigningOut] = useState(false);
+  const logout = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOut();
+      goTo('sign-in', true);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Please try again.';
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        window.alert(`Could not sign out: ${message}`);
+      } else {
+        Alert.alert('Could not sign out', message);
+      }
+    } finally {
+      setSigningOut(false);
+    }
+  };
+  const confirmLogout = () => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (window.confirm('Sign out of your SafeSphere account?')) void logout();
+      return;
+    }
+    Alert.alert('Sign out', 'Sign out of your SafeSphere account?', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Log out', style: 'destructive', onPress: () => { void logout(); } },
+    ]);
+  };
+
   return (
     <ScreenPage tabs activeTab="profile">
       <BrandHeader card showAccent={false} />
@@ -41,8 +70,14 @@ export function ProfileScreen() {
           </Pressable>
         ))}
       </View>
-      <Pressable onPress={() => Alert.alert('Sign out', 'Your local demo session has been signed out.', [{ text: 'OK', onPress: () => goTo('welcome', true) }])} style={[styles.logoutButton, { backgroundColor: palette.white, borderColor: palette.red }]}>
-        <Text style={[styles.logoutText, { color: palette.red }]}>Log out</Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={signingOut ? 'Signing out' : 'Log out'}
+        accessibilityState={{ disabled: signingOut, busy: signingOut }}
+        disabled={signingOut}
+        onPress={confirmLogout}
+        style={[styles.logoutButton, { backgroundColor: palette.white, borderColor: palette.red }, signingOut && styles.pressed]}>
+        <Text style={[styles.logoutText, { color: palette.red }]}>{signingOut ? 'Signing out…' : 'Log out'}</Text>
       </Pressable>
     </ScreenPage>
   );

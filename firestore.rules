@@ -1,0 +1,146 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function owns(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function validProfile(uid) {
+      return request.resource.data.keys().hasAll([
+          'uid', 'name', 'email', 'phone', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'uid', 'name', 'email', 'phone', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.uid == uid
+        && request.resource.data.name is string
+        && request.resource.data.email is string
+        && request.resource.data.phone is string
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validLocation(location) {
+      return location is map
+        && location.keys().hasAll(['latitude', 'longitude', 'accuracy', 'timestamp'])
+        && location.keys().hasOnly(['latitude', 'longitude', 'accuracy', 'timestamp'])
+        && location.latitude is number
+        && location.latitude >= -90
+        && location.latitude <= 90
+        && location.longitude is number
+        && location.longitude >= -180
+        && location.longitude <= 180
+        && (location.accuracy == null || (location.accuracy is number && location.accuracy >= 0))
+        && location.timestamp is number;
+    }
+
+    function validJourneyCreate() {
+      return request.resource.data.keys().hasAll([
+          'ownerUid', 'traveller', 'destination', 'status', 'sharedWithUids',
+          'latestLocation', 'startedAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'ownerUid', 'traveller', 'destination', 'status', 'sharedWithUids',
+          'latestLocation', 'startedAt', 'updatedAt', 'finishedAt'
+        ])
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.traveller is string
+        && request.resource.data.destination is string
+        && request.resource.data.destination.size() > 0
+        && request.resource.data.status == 'active'
+        && request.resource.data.sharedWithUids is list
+        && request.resource.data.sharedWithUids.size() <= 20
+        && !(request.auth.uid in request.resource.data.sharedWithUids)
+        && request.resource.data.latestLocation == null
+        && request.resource.data.startedAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && !('finishedAt' in request.resource.data.keys());
+    }
+
+    match /users/{uid} {
+      allow read: if owns(uid);
+      allow create: if owns(uid) && validProfile(uid);
+      allow update: if owns(uid)
+        && resource.data.uid == uid
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'name', 'email', 'phone', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.name is string
+        && request.resource.data.email is string
+        && request.resource.data.phone is string
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+
+      match /trustedContacts/{contactId} {
+        allow read: if owns(uid);
+        allow create: if owns(uid)
+          && request.resource.data.keys().hasAll([
+            'name', 'relationship', 'email', 'phone', 'status', 'createdAt', 'updatedAt'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'name', 'relationship', 'email', 'phone', 'status', 'createdAt', 'updatedAt'
+          ])
+          && request.resource.data.name is string
+          && request.resource.data.relationship is string
+          && request.resource.data.email is string
+          && request.resource.data.phone is string
+          && request.resource.data.status == 'pending'
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if owns(uid)
+          && request.resource.data.status == resource.data.status
+          && request.resource.data.get('contactUid', null) == resource.data.get('contactUid', null)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'relationship', 'email', 'phone', 'updatedAt'
+          ])
+          && request.resource.data.name is string
+          && request.resource.data.relationship is string
+          && request.resource.data.email is string
+          && request.resource.data.phone is string
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if owns(uid);
+      }
+    }
+
+    match /journeys/{journeyId} {
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && validJourneyCreate();
+
+      allow read: if signedIn()
+        && (resource.data.ownerUid == request.auth.uid
+          || request.auth.uid in resource.data.sharedWithUids);
+
+      allow update: if signedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.traveller == resource.data.traveller
+        && request.resource.data.startedAt == resource.data.startedAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'destination', 'sharedWithUids', 'latestLocation', 'status', 'updatedAt', 'finishedAt'
+        ])
+        && request.resource.data.destination is string
+        && request.resource.data.destination.size() > 0
+        && request.resource.data.sharedWithUids is list
+        && request.resource.data.sharedWithUids.size() <= 20
+        && !(request.auth.uid in request.resource.data.sharedWithUids)
+        && (request.resource.data.latestLocation == null
+          || validLocation(request.resource.data.latestLocation))
+        && request.resource.data.updatedAt == request.time
+        && ((resource.data.status == 'active'
+              && request.resource.data.status == 'active'
+              && request.resource.data.get('finishedAt', null) == resource.data.get('finishedAt', null))
+          || (resource.data.status == 'active'
+              && request.resource.data.status == 'completed'
+              && request.resource.data.finishedAt == request.time));
+
+      allow delete: if false;
+    }
+  }
+}

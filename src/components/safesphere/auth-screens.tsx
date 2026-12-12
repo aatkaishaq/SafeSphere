@@ -3,12 +3,31 @@ import { useMemo, useState } from 'react';
 import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { BrandHeader, Field, goTo, Heading, LinkButton, PrimaryButton, ScreenPage, Surface } from './ui';
+import { getFriendlyAuthError } from '@/services/auth';
 
 export function SignInScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
+  const { signIn, resetPassword } = useSafeSphereDemo();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const requestPasswordReset = async () => {
+    if (!email.trim()) {
+      Alert.alert('Password reset', 'Enter your email address above, then choose Forgot password again.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await resetPassword(email);
+      Alert.alert('Check your email', 'If an account exists for that address, Firebase will send a password reset link.');
+    } catch (error) {
+      Alert.alert('Could not send reset email', getFriendlyAuthError(error));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <ScreenPage>
@@ -19,16 +38,25 @@ export function SignInScreen() {
         <Field label="Password" placeholder="Enter your password" value={password} onChangeText={setPassword} secureTextEntry />
         <LinkButton
           label="Forgot password?"
-          onPress={() => Alert.alert('Password reset', 'Password reset will be connected when account services are added.')}
+          onPress={requestPasswordReset}
         />
         <PrimaryButton
-          label="Sign in"
-          onPress={() => {
+          label={busy ? 'Signing in…' : 'Sign in'}
+          disabled={busy}
+          onPress={async () => {
             if (!email.trim() || !password) {
               Alert.alert('Enter your details', 'Add your email address and password to continue.');
               return;
             }
-            goTo('home', true);
+            setBusy(true);
+            try {
+              await signIn(email, password);
+              goTo('home', true);
+            } catch (error) {
+              Alert.alert('Could not sign in', getFriendlyAuthError(error));
+            } finally {
+              setBusy(false);
+            }
           }}
         />
         <View style={styles.promptRow}>
@@ -47,17 +75,18 @@ export function SignInScreen() {
 export function CreateAccountScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { profile, setProfile } = useSafeSphereDemo();
+  const { profile, registerAccount } = useSafeSphereDemo();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [accepted, setAccepted] = useState(false);
+  const [busy, setBusy] = useState(false);
 
-  const submit = () => {
+  const submit = async () => {
     if (!name.trim() || !email.trim() || !phone.trim() || !password || !confirmation) {
-      Alert.alert('Complete the form', 'Fill in each field to create your demo account.');
+      Alert.alert('Complete the form', 'Fill in each field to create your account.');
       return;
     }
     if (password !== confirmation) {
@@ -68,13 +97,20 @@ export function CreateAccountScreen() {
       Alert.alert('Please agree to continue', 'Review and accept the Terms of Service and Privacy Policy.');
       return;
     }
-    setProfile({
-      name: name.trim(),
-      email: email.trim(),
-      phone: phone.trim(),
-      photoUri: profile.photoUri,
-    });
-    goTo('home', true);
+    setBusy(true);
+    try {
+      await registerAccount({
+        name: name.trim(),
+        email: email.trim(),
+        phone: phone.trim(),
+        photoUri: profile.photoUri,
+      }, password);
+      goTo('home', true);
+    } catch (error) {
+      Alert.alert('Could not create account', getFriendlyAuthError(error));
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -93,7 +129,7 @@ export function CreateAccountScreen() {
           </View>
           <Text style={styles.consentText}>I agree to the Terms of Service and Privacy Policy.</Text>
         </Pressable>
-        <PrimaryButton label="Create account" onPress={submit} />
+        <PrimaryButton label={busy ? 'Creating account…' : 'Create account'} disabled={busy} onPress={submit} />
         <View style={styles.promptRow}>
           <Text style={styles.promptText}>Already have an account?</Text>
           <LinkButton label="Sign in" onPress={() => goTo('sign-in')} />
