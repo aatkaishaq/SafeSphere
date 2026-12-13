@@ -1,22 +1,29 @@
 import { Image } from 'expo-image';
 import { useLocalSearchParams } from 'expo-router';
-import { useMemo, useState } from 'react';
-import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useSafeSphereDemo, type ThemePalette, type TrustedContact } from './state';
-import { Badge, BrandHeader, Field, goBack, goTo, Heading, LinkButton, PrimaryButton, RouteArtwork, ScreenPage, Surface } from './ui';
+import { Badge, BrandHeader, Field, goBack, goTo, Heading, LinkButton, PrimaryButton, ScreenPage, Surface } from './ui';
 import { UserAvatar } from './user-avatar';
+import { removeContact, respondToContactInvitation, sendContactInvitation } from '@/services/contacts';
+import { authErrorMessage } from '@/services/auth';
+import * as Location from 'expo-location';
+import { sendSos, acknowledgeSos, acknowledgeStandaloneSos, subscribeToSosAlert } from '@/services/safety';
+import { getDrivingRoute, getPlace, type DrivingRoute, type MapDestination } from '@/services/maps';
+import { JourneyMap } from '@/features/map/journey-map';
 
 export function TrustedContactsScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { contacts } = useSafeSphereDemo();
+  const { contacts, user, refreshContacts } = useSafeSphereDemo();
   return (
     <ScreenPage tabs activeTab="safety">
       <BrandHeader showProfileAction card />
       <Heading title="Trusted contacts" subtitle="People who can follow your journey and receive SOS alerts." />
       <Surface style={styles.privacyBanner}>
         <Text style={styles.bodyText}>Only people you approve can view a shared journey.</Text>
+        {user ? <Text style={styles.bodyMuted}>Your SafeSphere ID (share this to connect): {user.uid}</Text> : null}
       </Surface>
       {contacts.map((contact) => (
         <View key={contact.email || contact.name} style={styles.contactRow}>
@@ -25,7 +32,17 @@ export function TrustedContactsScreen() {
             <Text style={styles.cardTitle}>{contact.name}</Text>
             <Text style={styles.bodyMuted}>{contact.relationship} · {contact.phone}</Text>
           </View>
-          <Badge label="APPROVED" />
+          <Badge label={contact.status === 'accepted' && contact.contactUid ? 'ACCEPTED' : 'PENDING'} />
+          <Pressable accessibilityRole="button" onPress={() => Alert.alert('Remove contact?', 'This removes the contact from your safety circle.', [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Remove', style: 'destructive', onPress: async () => {
+              if (!user || !contact.id) return;
+              try { await removeContact(user.uid, contact.id); await refreshContacts(); }
+              catch (error) { Alert.alert('Could not remove contact', authErrorMessage(error)); }
+            } },
+          ])}>
+            <Text style={styles.removeContact}>Remove</Text>
+          </Pressable>
         </View>
       ))}
       <PrimaryButton label="＋  Add trusted contact" onPress={() => goTo('add-contact')} />
@@ -37,16 +54,23 @@ export function TrustedContactsScreen() {
 export function AddContactScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { setPendingContact } = useSafeSphereDemo();
+  const { setPendingContact, user, profile, refreshContacts } = useSafeSphereDemo();
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
-  const submit = () => {
-    if (!name.trim() || (!phone.trim() && !email.trim())) {
-      Alert.alert('Add contact details', 'Enter a name and either a phone number or email address.');
+  const [contactUid, setContactUid] = useState('');
+  const submit = async () => {
+    if (!name.trim() || !contactUid.trim()) {
+      Alert.alert('SafeSphere ID required', 'Ask your trusted contact to share their SafeSphere ID from the Trusted contacts screen.');
       return;
     }
-    const contact: TrustedContact = { name: name.trim(), relationship: 'Trusted contact', phone: phone.trim(), email: email.trim() };
+    const contact: TrustedContact = { name: name.trim(), relationship: 'Trusted contact', phone: phone.trim(), email: email.trim(), contactUid: contactUid.trim() };
+    if (!user) { Alert.alert('Sign in required', 'Sign in before saving trusted contacts.'); return; }
+    try {
+      await sendContactInvitation(user.uid, contactUid.trim(), profile.name || user.displayName || 'SafeSphere user', user.email ?? '', contact);
+      await refreshContacts();
+    }
+    catch (error) { Alert.alert('Could not save contact', authErrorMessage(error)); return; }
     setPendingContact(contact);
     goTo('invitation');
   };
@@ -57,10 +81,11 @@ export function AddContactScreen() {
       <Heading title="Add trusted contact" subtitle="Invite someone you trust to follow your journeys." back />
       <View style={styles.addForm}>
         <Field label="Full name" placeholder="Full name" value={name} onChangeText={setName} />
+        <Field label="Their SafeSphere ID" placeholder="Paste their account ID" value={contactUid} onChangeText={setContactUid} />
         <Field label="Phone number" placeholder="+92 3XX XXXXXXX" value={phone} onChangeText={setPhone} keyboardType="phone-pad" />
-        <Field label="Email address" placeholder="name@example.com" value={email} onChangeText={setEmail} keyboardType="email-address" />
+        <Field label="Email (optional)" placeholder="name@example.com" value={email} onChangeText={setEmail} keyboardType="email-address" />
         <PrimaryButton label="Send invitation" onPress={submit} />
-        <Text style={styles.privacyNote}>They must accept before they can view your journey.</Text>
+        <Text style={styles.privacyNote}>They must accept before they can view your journey. Both people need an account.</Text>
       </View>
     </ScreenPage>
   );
@@ -71,7 +96,7 @@ export function InvitationScreen() {
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
   const params = useLocalSearchParams<{ invitationId?: string }>();
   const invitationId = Array.isArray(params.invitationId) ? params.invitationId[0] : params.invitationId;
-  const { pendingContact, setPendingContact, incomingInvitations, acceptInvitation, declineInvitation } = useSafeSphereDemo();
+  const { pendingContact, setPendingContact, incomingInvitations, acceptInvitation, declineInvitation, refreshContacts, user } = useSafeSphereDemo();
   const invitation = incomingInvitations.find((item) => item.id === invitationId);
 
   if (invitationId) {
@@ -102,20 +127,14 @@ export function InvitationScreen() {
         <PrimaryButton
           label="Accept invitation"
           tone="teal"
-          onPress={() => {
-            acceptInvitation(invitation.id);
-            goTo('trusted-dashboard', true);
-          }}
+          onPress={() => { if (!user) return; void respondToContactInvitation(invitation.id, user.uid, true).then(async () => { acceptInvitation(invitation.id); await refreshContacts(); goTo('trusted-dashboard', true); }).catch((error: unknown) => Alert.alert('Could not accept invitation', error instanceof Error ? error.message : 'Try again.')); }}
         />
         <View style={styles.buttonGap} />
         <PrimaryButton
           label="Decline"
           outline
           tone="red"
-          onPress={() => {
-            declineInvitation(invitation.id);
-            goTo('trusted-dashboard', true);
-          }}
+          onPress={() => { if (!user) return; void respondToContactInvitation(invitation.id, user.uid, false).then(() => { declineInvitation(invitation.id); goTo('trusted-dashboard', true); }).catch((error: unknown) => Alert.alert('Could not decline invitation', error instanceof Error ? error.message : 'Try again.')); }}
         />
       </ScreenPage>
     );
@@ -125,7 +144,7 @@ export function InvitationScreen() {
   return (
     <ScreenPage>
       <BrandHeader />
-      <Heading title="Invitation ready" subtitle={`Your invitation to ${name} has been prepared.`} />
+      <Heading title="Invitation sent" subtitle={`Your invitation to ${name} is waiting for their response.`} />
       <Surface style={styles.invitationCard}>
         <View style={styles.invitationIdentity}>
           <UserAvatar name={name} photoUri={pendingContact?.photoUri} size={48} />
@@ -135,7 +154,7 @@ export function InvitationScreen() {
           </View>
         </View>
       </Surface>
-      <Text style={styles.invitationCopy}>This is a frontend demo. No real message has been sent. In the connected version, they can accept or decline from their own device.</Text>
+        <Text style={styles.invitationCopy}>Ask them to open SafeSphere and accept your invitation. They’ll see it on the Shared with me screen.</Text>
       <PrimaryButton
         label="Back to trusted contacts"
         tone="teal"
@@ -156,21 +175,33 @@ export function LocationPermissionScreen({ returnTo = 'home' }: { returnTo?: str
     <ScreenPage>
       <BrandHeader />
       <Heading title="Allow location access" />
-      <Text style={styles.locationCopy}>SafeSphere uses your location during an active journey so trusted contacts can follow your route and receive your latest available location in an emergency.</Text>
+      <Text style={styles.locationCopy}>SafeSphere uses your device location while this screen is open during an active journey. The latest fix is saved to your journey, and is visible only to accepted accounts you selected.</Text>
       <Surface style={styles.locationCard}>
         <Text style={styles.cardTitle}>While your journey is active</Text>
-        <Text style={styles.bodyMuted}>Your location is shared only with contacts you approve. You can stop sharing at any time.</Text>
+        <Text style={styles.bodyMuted}>Pending contacts cannot view a journey. You can stop foreground location sharing at any time.</Text>
       </Surface>
       <PrimaryButton
         label="Allow location access"
-        onPress={() => {
-          setLocationAllowed(true);
-          if (returnTo === 'active-journey') setOwnJourneyActive(true);
-          Alert.alert(
-            'Demo location permission',
-            'Location permission is simulated in this screen demo.',
-            [{ text: 'Continue', onPress: () => goTo(returnTo, true) }]
-          );
+        onPress={async () => {
+          try {
+            const permission = await Location.requestForegroundPermissionsAsync();
+            if (permission.status !== 'granted') {
+              Alert.alert('Location permission needed', 'SafeSphere needs foreground location access while your active journey screen is open.', [
+                { text: 'Not now', style: 'cancel' },
+                { text: 'Open settings', onPress: () => { void Linking.openSettings(); } },
+              ]);
+              return;
+            }
+            if (!(await Location.hasServicesEnabledAsync())) {
+              Alert.alert('Turn on device location', 'Enable Location Services on your device, then try again.');
+              return;
+            }
+            setLocationAllowed(true);
+            if (returnTo === 'active-journey') setOwnJourneyActive(true);
+            goTo(returnTo, true);
+          } catch {
+            Alert.alert('Could not access location', 'Check your device location settings and try again.');
+          }
         }}
       />
       <LinkButton label="Not now" onPress={() => goBack('home')} />
@@ -181,22 +212,37 @@ export function LocationPermissionScreen({ returnTo = 'home' }: { returnTo?: str
 export function SosConfirmScreen({ returnTo = 'home' }: { returnTo?: string }) {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { contacts, ownJourneyActive } = useSafeSphereDemo();
+  const { contacts, ownJourneyActive, activeJourneyId } = useSafeSphereDemo();
+  const acceptedContacts = contacts.filter((contact) => contact.status === 'accepted' && contact.contactUid).slice(0, 5);
+  const [sending, setSending] = useState(false);
   const destination = returnTo === 'active-journey' && ownJourneyActive ? 'active-journey' : 'home';
+  const submitSos = async () => {
+    if (sending) return;
+    setSending(true);
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
+      if (permission.status !== 'granted') throw new Error('Location permission is required to send your current location with SOS.');
+      const current = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      const result = await sendSos({ latitude: current.coords.latitude, longitude: current.coords.longitude, accuracy: current.coords.accuracy, timestamp: current.timestamp }, activeJourneyId);
+      goTo(`sos-sent?returnTo=${destination}&recipientCount=${result.recipientCount}`, true);
+    } catch (error) {
+      Alert.alert('SOS was not sent', error instanceof Error ? error.message : 'Check your connection and try again.');
+    } finally { setSending(false); }
+  };
   return (
     <ScreenPage>
       <BrandHeader back />
       <View style={styles.sosHero}>
         <Image source={require('@/assets/sos-alert.svg')} style={styles.sosIcon} contentFit="contain" accessibilityLabel="Emergency alert" />
         <Text style={styles.sosTitle}>Do you need help?</Text>
-        <Text style={styles.bodyMuted}>This prototype will only show a demo alert. It will not contact anyone or share your location.</Text>
+        <Text style={styles.bodyMuted}>This shares your SOS and current location with up to five accepted contacts in SafeSphere.</Text>
       </View>
       <Surface style={styles.alertRecipients}>
-        <Text style={styles.fieldLabel}>DEMO RECIPIENTS</Text>
-        <Text style={styles.cardTitle}>{contacts.map((contact) => contact.name).join(', ')}</Text>
-        <Text style={styles.bodyMuted}>Location details are simulated in this demo.</Text>
+        <Text style={styles.fieldLabel}>TRUSTED CONTACTS</Text>
+        <Text style={styles.cardTitle}>{acceptedContacts.map((contact) => contact.name).join(', ') || 'No accepted contacts yet'}</Text>
+        <Text style={styles.bodyMuted}>They will see the alert in SafeSphere while connected.</Text>
       </Surface>
-      <PrimaryButton label="Preview SOS alert" tone="red" onPress={() => goTo(`sos-sent?returnTo=${destination}`, true)} />
+      <PrimaryButton label={sending ? 'Sending SOS…' : 'Send SOS with my location'} tone="red" disabled={sending} onPress={() => { void submitSos(); }} />
       <View style={styles.buttonGap} />
       <PrimaryButton label="I'm safe – cancel" outline onPress={() => goTo(destination, true)} />
     </ScreenPage>
@@ -207,17 +253,19 @@ export function SosSentScreen({ returnTo = 'home' }: { returnTo?: string }) {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
   const { profile, ownJourneyActive } = useSafeSphereDemo();
+  const params = useLocalSearchParams<{ recipientCount?: string }>();
+  const recipientCount = Number(params.recipientCount ?? 0);
   const destination = returnTo === 'active-journey' && ownJourneyActive ? 'active-journey' : 'home';
   return (
     <ScreenPage>
       <BrandHeader />
-      <Heading title="SOS alert preview" subtitle="This is a demo only. Your trusted contacts have not been notified." />
+      <Heading title="SOS alert sent" subtitle={recipientCount ? `Your current location was shared with ${recipientCount} accepted trusted contact${recipientCount === 1 ? '' : 's'}. They can see it in SafeSphere while connected.` : 'Your SOS and current location were saved, but no accepted trusted contacts are available to share it with.'} />
       <Surface style={styles.sentCard}>
         <View style={styles.invitationIdentity}>
           <UserAvatar name={profile.name} photoUri={profile.photoUri} size={46} />
           <View style={styles.contactCopy}>
-            <Text style={styles.sentTitle}>Demo alert prepared</Text>
-            <Text style={styles.bodyMuted}>No message or live location was sent.</Text>
+            <Text style={styles.sentTitle}>{recipientCount ? 'Trusted contacts updated' : 'SOS saved'}</Text>
+            <Text style={styles.bodyMuted}>Your SOS and current location were saved securely.</Text>
           </View>
         </View>
       </Surface>
@@ -229,7 +277,6 @@ export function SosSentScreen({ returnTo = 'home' }: { returnTo?: string }) {
         outline
         onPress={() => goTo(destination, true)}
       />
-      <LinkButton label="Open trusted contact alert demo" onPress={() => goTo('emergency-alert')} />
     </ScreenPage>
   );
 }
@@ -237,38 +284,49 @@ export function SosSentScreen({ returnTo = 'home' }: { returnTo?: string }) {
 export function EmergencyAlertScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { selectedSharedJourney, setSharedJourneySos } = useSafeSphereDemo();
-  const journey = selectedSharedJourney;
+  const params = useLocalSearchParams<{ journeyId?: string; alertId?: string }>();
+  const { selectedSharedJourney, selectSharedJourney, contacts } = useSafeSphereDemo();
+  const journeyId = typeof params.journeyId === 'string' ? params.journeyId : undefined;
+  const alertId = typeof params.alertId === 'string' ? params.alertId : undefined;
+  const [standaloneAlert, setStandaloneAlert] = useState<{ ownerUid: string; ownerName: string; location: { latitude: number; longitude: number; accuracy: number | null; timestamp: number } } | null>(null);
+  useEffect(() => { if (journeyId) selectSharedJourney(journeyId); }, [journeyId, selectSharedJourney]);
+  useEffect(() => { if (alertId) return subscribeToSosAlert(alertId, setStandaloneAlert); }, [alertId]);
+  const journey = alertId ? null : selectedSharedJourney;
+  const alertName = journey?.traveller ?? standaloneAlert?.ownerName ?? 'A trusted contact';
+  const alertLocation = journey?.latestLocation ?? standaloneAlert?.location;
+  const phone = contacts.find((contact) => contact.contactUid === (journey?.ownerUid ?? standaloneAlert?.ownerUid))?.phone;
+  const callTraveller = () => phone ? void Linking.openURL(`tel:${encodeURIComponent(phone)}`) : Alert.alert('Phone unavailable', 'This contact has not added a phone number.');
   return (
     <ScreenPage backgroundColor={activePalette.red} scrollBackgroundColor={activePalette.background} statusBarStyle="light" contentStyle={styles.alertPage}>
       <View style={styles.redAlertHeader}>
         <Text style={styles.alertEyebrow}>EMERGENCY ALERT</Text>
-        <Text style={styles.alertTitle}>{journey ? `${journey.traveller} needs help.` : 'A trusted contact needs help.'}</Text>
+        <Text style={styles.alertTitle}>{alertName} needs help.</Text>
         <Text style={styles.alertSubtitle}>An SOS alert was received by your safety circle.</Text>
       </View>
       <Surface style={styles.alertInfoCard}>
         <View style={styles.invitationIdentity}>
-          <UserAvatar name={journey?.traveller ?? 'Trusted contact'} photoUri={journey?.travellerPhotoUri} size={48} />
+          <UserAvatar name={alertName} photoUri={journey?.travellerPhotoUri} size={48} />
           <View style={styles.contactCopy}>
-            <Text style={styles.cardTitle}>{journey?.traveller ?? 'Trusted contact'}</Text>
-            <Text style={styles.bodyMuted}>Received just now · Demo alert</Text>
+            <Text style={styles.cardTitle}>{alertName}</Text>
+            <Text style={styles.bodyMuted}>SafeSphere safety alert</Text>
           </View>
         </View>
         <Text style={styles.redNote}>Last known location</Text>
-        <Text style={styles.bodyMuted}>Near {journey?.origin ?? 'the last reported location'}</Text>
+        <Text style={styles.bodyMuted}>{alertLocation ? `${alertLocation.latitude.toFixed(5)}, ${alertLocation.longitude.toFixed(5)} · ±${Math.round(alertLocation.accuracy ?? 0)} m` : `Near ${journey?.origin ?? 'last reported location'}`}</Text>
       </Surface>
-      <PrimaryButton label="View live location" onPress={() => goTo('live-monitoring')} />
-      <View style={styles.buttonGap} />
+      {standaloneAlert ? <JourneyMap destination={{ name: 'Last known location', address: alertName, latitude: standaloneAlert.location.latitude, longitude: standaloneAlert.location.longitude }} /> : null}
+      {journey ? <PrimaryButton label="View live location" onPress={() => goTo('live-monitoring')} /> : null}
+      {journey ? <View style={styles.buttonGap} /> : null}
       <PrimaryButton
-        label={`Call ${journey?.traveller ?? 'traveller'}`}
+        label={`Call ${alertName}`}
         tone="teal"
-        onPress={() => Alert.alert('Call traveller', 'Calling is not connected in this local demo.')}
+        onPress={callTraveller}
       />
       <LinkButton
         label="Acknowledge alert"
         onPress={() => {
-          if (journey) setSharedJourneySos(journey.id, false);
-          goTo('trusted-dashboard', true);
+          const acknowledge = journey ? acknowledgeSos(journey.id) : alertId ? acknowledgeStandaloneSos(alertId) : Promise.resolve({ acknowledged: true });
+          void acknowledge.then(() => goTo('trusted-dashboard', true)).catch((error: unknown) => Alert.alert('Could not acknowledge alert', error instanceof Error ? error.message : 'Try again.'));
         }}
       />
     </ScreenPage>
@@ -278,7 +336,14 @@ export function EmergencyAlertScreen() {
 export function TrustedDashboardScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { incomingInvitations, sharedContacts, sharedJourneys, selectSharedJourney, setSharedJourneySos } = useSafeSphereDemo();
+  const { incomingInvitations, sharedContacts, sharedJourneys, incomingJourneyAlerts, incomingSosAlerts, alertPreferences, selectSharedJourney } = useSafeSphereDemo();
+  const params = useLocalSearchParams<{ journeyId?: string }>();
+  const requestedJourneyId = typeof params.journeyId === 'string' ? params.journeyId : undefined;
+  useEffect(() => {
+    if (!requestedJourneyId || !sharedJourneys.some((journey) => journey.id === requestedJourneyId)) return;
+    selectSharedJourney(requestedJourneyId);
+    goTo('live-monitoring', true);
+  }, [requestedJourneyId, sharedJourneys, selectSharedJourney]);
   return (
     <ScreenPage tabs activeTab="home">
       <BrandHeader showProfileAction card />
@@ -303,6 +368,29 @@ export function TrustedDashboardScreen() {
       )) : (
         <Text style={styles.bodyMuted}>No invitations waiting for your response.</Text>
       )}
+
+      <Text style={styles.sectionLabel}>SAFETY ALERTS</Text>
+      {alertPreferences.sosAlerts ? incomingSosAlerts.map((alert) => (
+        <Pressable key={alert.id} onPress={() => goTo(`emergency-alert?alertId=${encodeURIComponent(alert.id)}`)}>
+          <Surface style={styles.invitationRow}>
+            <View style={styles.contactCopy}>
+              <Badge label="SOS ALERT" tone="red" />
+              <Text style={styles.cardTitle}>{alert.ownerName} sent an SOS</Text>
+              <Text style={styles.bodyMuted}>Tap to view their latest reported location.</Text>
+            </View>
+          </Surface>
+        </Pressable>
+      )) : null}
+      {alertPreferences.journeyUpdates ? incomingJourneyAlerts.slice(0, 5).map((alert) => (
+        <Surface key={alert.id} style={styles.invitationRow}>
+          <View style={styles.contactCopy}>
+            <Badge label={alert.kind === 'arrived' ? 'ARRIVAL' : 'ROUTE DEVIATION'} tone={alert.kind === 'arrived' ? 'teal' : 'red'} />
+            <Text style={styles.cardTitle}>{alert.ownerName} {alert.kind === 'arrived' ? 'arrived safely' : 'left the planned route'}</Text>
+            <Text style={styles.bodyMuted}>{alert.createdAt ? new Date(alert.createdAt).toLocaleString() : 'Just now'}</Text>
+          </View>
+        </Surface>
+      )) : null}
+      {(!alertPreferences.sosAlerts || !incomingSosAlerts.length) && (!alertPreferences.journeyUpdates || !incomingJourneyAlerts.length) ? <Text style={styles.bodyMuted}>No new safety alerts.</Text> : null}
 
       <Text style={styles.sectionLabel}>LIVE JOURNEYS</Text>
       {sharedJourneys.length ? sharedJourneys.map((journey) => (
@@ -335,12 +423,8 @@ export function TrustedDashboardScreen() {
             />
           ) : journey.status === 'active' ? (
             <LinkButton
-              label={`Preview ${journey.traveller}'s SOS alert`}
-              onPress={() => {
-                selectSharedJourney(journey.id);
-                setSharedJourneySos(journey.id, true);
-                goTo('emergency-alert');
-              }}
+              label={journey.deviationAt ? 'Open route deviation update' : 'Journey is being shared'}
+              onPress={() => { selectSharedJourney(journey.id); goTo(journey.sosActive ? 'emergency-alert' : 'live-monitoring'); }}
             />
           ) : null}
         </View>
@@ -374,13 +458,45 @@ export function TrustedDashboardScreen() {
 export function LiveMonitoringScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { selectedSharedJourney, setSharedJourneySos } = useSafeSphereDemo();
+  const { selectedSharedJourney, contacts } = useSafeSphereDemo();
   const journey = selectedSharedJourney;
+  const [route, setRoute] = useState<DrivingRoute | null>(null);
+  const [resolved, setResolved] = useState<{ journeyId: string; destination: MapDestination } | null>(null);
+  const lastRouteAt = useRef(0);
+  const sharedJourneyId = journey?.id;
+  const destinationPlaceId = journey?.destinationPlaceId;
+  const fallbackDestination = journey?.destination;
+  const fallbackLatitude = journey?.destinationLocation?.latitude;
+  const fallbackLongitude = journey?.destinationLocation?.longitude;
+  useEffect(() => {
+    if (!sharedJourneyId) return;
+    let active = true;
+    void (async () => {
+      try {
+        const destination = destinationPlaceId
+          ? await getPlace(destinationPlaceId)
+          : fallbackLatitude !== undefined && fallbackLongitude !== undefined
+            ? { name: fallbackDestination ?? 'Destination', address: '', latitude: fallbackLatitude, longitude: fallbackLongitude }
+            : null;
+        if (active && destination) { setResolved({ journeyId: sharedJourneyId, destination }); lastRouteAt.current = 0; }
+      } catch { if (active) setResolved(null); }
+    })();
+    return () => { active = false; };
+  }, [sharedJourneyId, destinationPlaceId, fallbackLatitude, fallbackLongitude, fallbackDestination]);
+  const destination = resolved && resolved.journeyId === journey?.id ? resolved.destination : null;
+  useEffect(() => {
+    if (!journey?.latestLocation || !destination || Date.now() - lastRouteAt.current < 45_000) return;
+    lastRouteAt.current = Date.now();
+    void getDrivingRoute(journey.latestLocation, destination).then(setRoute).catch(() => setRoute(null));
+  }, [journey, destination]);
+  const callerPhone = contacts.find((contact) => contact.contactUid === journey?.ownerUid)?.phone;
+  const callTraveller = () => callerPhone ? void Linking.openURL(`tel:${encodeURIComponent(callerPhone)}`) : Alert.alert('Phone unavailable', 'This contact has not added a phone number.');
+  const mapDestination = destination;
   return (
     <ScreenPage contentStyle={styles.monitorPage}>
       <View style={styles.monitorMap}>
+        {mapDestination ? <JourneyMap destination={mapDestination} fix={journey?.latestLocation ?? null} route={route} mode="active" /> : null}
         <BrandHeader back />
-        <RouteArtwork style={styles.monitorRoute} variant="full" />
         <Badge label={journey?.sosActive ? 'SOS ALERT' : 'LIVE'} tone={journey?.sosActive ? 'red' : 'teal'} />
         <Text style={styles.monitorMapTitle}>{journey ? `${journey.traveller}'s live journey` : 'Shared journey'}</Text>
       </View>
@@ -394,23 +510,21 @@ export function LiveMonitoringScreen() {
         </View>
         <Text style={styles.cardTitle}>{journey?.destination ?? 'Destination unavailable'}</Text>
         <Text style={styles.bodyMuted}>From {journey?.origin ?? 'last shared location'}</Text>
-        <Text style={styles.eta}>{journey?.eta ?? '—'}</Text>
-        <Text style={styles.bodyMuted}>{journey?.remaining ?? 'No live progress available'}</Text>
-        <View style={styles.progressTrack}><View style={styles.progressFill} /></View>
-        <Badge label="Demo location · Updated just now" tone="gray" />
+        <Text style={styles.eta}>{route ? `${Math.max(1, Math.round(route.durationSeconds / 60))} min` : 'Calculating route…'}</Text>
+        <Text style={styles.bodyMuted}>{route ? `${(route.distanceMeters / 1000).toFixed(1)} km remaining · OpenStreetMap estimate` : 'Waiting for latest location and route estimate'}</Text>
+        {journey?.latestLocation ? <Badge label={`GPS updated ${new Date(journey.latestLocation.timestamp).toLocaleTimeString()}`} tone="gray" /> : null}
         <View style={styles.monitorActions}>
           <PrimaryButton
             label={`Call ${journey?.traveller ?? 'traveller'}`}
             outline
-            onPress={() => Alert.alert('Call traveller', 'Calling is not connected in this local demo.')}
+            onPress={callTraveller}
           />
           <PrimaryButton
-            label={journey?.sosActive ? 'View SOS alert' : 'Preview SOS alert'}
+            label={journey?.sosActive ? 'View SOS alert' : 'Back to shared journeys'}
             tone="red"
             onPress={() => {
               if (!journey) return;
-              setSharedJourneySos(journey.id, true);
-              goTo('emergency-alert');
+              goTo(journey.sosActive ? 'emergency-alert' : 'trusted-dashboard');
             }}
           />
         </View>
@@ -457,6 +571,7 @@ function createStyles(palette: ThemePalette) {
   fieldLabel: { color: palette.text, fontSize: 10, fontWeight: '700', letterSpacing: 0.3 },
   privacyBanner: { marginTop: 22, marginBottom: 14, backgroundColor: palette.paleBlue, borderColor: palette.paleBlue },
   contactRow: { minHeight: 72, flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderColor: palette.border, backgroundColor: palette.white },
+  removeContact: { color: palette.red, fontSize: 10, fontWeight: '700', paddingHorizontal: 4 },
   initialAvatar: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: palette.paleTeal },
   invitationIdentity: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   sharedJourneyIdentity: { flexDirection: 'row', alignItems: 'center', gap: 12 },

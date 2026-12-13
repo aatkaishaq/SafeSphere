@@ -5,9 +5,11 @@ import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeSphereDemo, type ThemePalette } from './state';
 import { BrandHeader, Field, goTo, Heading, PrimaryButton, ScreenPage, Surface } from './ui';
 import { UserAvatar } from './user-avatar';
+import { saveProfile } from '@/services/profiles';
+import { authErrorMessage } from '@/services/auth';
 
 export function PersonalInformationScreen() {
-  const { palette, profile, setProfile } = useSafeSphereDemo();
+  const { palette, profile, setProfile, user } = useSafeSphereDemo();
   const styles = useMemo(() => createStyles(palette), [palette]);
   const [name, setName] = useState(profile.name);
   const [email, setEmail] = useState(profile.email);
@@ -36,13 +38,18 @@ export function PersonalInformationScreen() {
     }
   };
 
-  const save = () => {
+  const save = async () => {
     if (!name.trim() || !email.trim()) {
       Alert.alert('Add your details', 'Your name and email address are required.');
       return;
     }
-    setProfile({ name: name.trim(), email: email.trim(), phone: phone.trim(), photoUri });
-    goTo('profile', true);
+    if (!user) { Alert.alert('Sign in required', 'Sign in to save profile changes.'); return; }
+    const updated = { name: name.trim(), email: email.trim(), phone: phone.trim(), photoUri };
+    try {
+      await saveProfile(user.uid, updated);
+      setProfile(updated);
+      goTo('profile', true);
+    } catch (error) { Alert.alert('Could not save profile', authErrorMessage(error)); }
   };
 
   return (
@@ -77,7 +84,7 @@ export function PersonalInformationScreen() {
           <Field label="Phone number (optional)" placeholder="Add your phone number" value={phone} onChangeText={setPhone} keyboardType="phone-pad" />
         </View>
       </Surface>
-      <Text style={styles.note}>Your details and selected photo stay in this demo session only.</Text>
+      <Text style={styles.note}>Your details are saved to your account. Your selected photo is kept local and is not uploaded.</Text>
       <PrimaryButton label="Save changes" onPress={save} />
       <View style={styles.cancelSpacing}>
         <PrimaryButton label="Cancel" outline onPress={() => goTo('profile', true)} />

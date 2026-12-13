@@ -4,6 +4,7 @@ import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeSphereDemo, type ThemePalette } from './state';
 import { goTo, Heading, ScreenPage, Surface, BrandHeader } from './ui';
 import { UserAvatar } from './user-avatar';
+import { authErrorMessage, signOut } from '@/services/auth';
 
 const settings = [
   { title: 'Appearance', detail: 'Choose Dark, Light or Pink', route: 'themes' },
@@ -41,7 +42,7 @@ export function ProfileScreen() {
           </Pressable>
         ))}
       </View>
-      <Pressable onPress={() => Alert.alert('Sign out', 'Your local demo session has been signed out.', [{ text: 'OK', onPress: () => goTo('welcome', true) }])} style={[styles.logoutButton, { backgroundColor: palette.white, borderColor: palette.red }]}>
+      <Pressable onPress={() => Alert.alert('Sign out', 'Sign out of your SafeSphere account?', [{ text: 'Cancel', style: 'cancel' }, { text: 'Log out', style: 'destructive', onPress: async () => { try { await signOut(); goTo('welcome', true); } catch (error) { Alert.alert('Could not sign out', authErrorMessage(error)); } } }])} style={[styles.logoutButton, { backgroundColor: palette.white, borderColor: palette.red }]}>
         <Text style={[styles.logoutText, { color: palette.red }]}>Log out</Text>
       </Pressable>
     </ScreenPage>

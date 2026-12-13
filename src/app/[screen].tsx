@@ -1,4 +1,5 @@
 import { useLocalSearchParams } from 'expo-router';
+import { useEffect } from 'react';
 
 import { CreateAccountScreen, SignInScreen } from '@/components/safesphere/auth-screens';
 import {
@@ -27,11 +28,24 @@ import {
 } from '@/components/safesphere/safety-screens';
 import { HelpSupportScreen, NotificationsScreen } from '@/components/safesphere/settings-screens';
 import { goTo, Heading, PrimaryButton, ScreenPage } from '@/components/safesphere/ui';
+import { useSafeSphereDemo } from '@/components/safesphere/state';
+import { auth } from '@/services/firebase';
 
 export default function ScreenRoute() {
   const params = useLocalSearchParams<{ screen?: string; returnTo?: string }>();
   const screen = Array.isArray(params.screen) ? params.screen[0] : params.screen;
   const returnTo = Array.isArray(params.returnTo) ? params.returnTo[0] : params.returnTo;
+  const { user, authReady } = useSafeSphereDemo();
+  const authenticated = Boolean(user || auth?.currentUser);
+  const isAuthScreen = screen === 'sign-in' || screen === 'create-account';
+
+  useEffect(() => {
+    if (authReady && !authenticated && !isAuthScreen) goTo('welcome', true);
+  }, [authReady, authenticated, isAuthScreen]);
+
+  if (!authReady || (!authenticated && !isAuthScreen)) {
+    return <ScreenPage><Heading title="Restoring your account…" /></ScreenPage>;
+  }
 
   switch (screen) {
     case 'sign-in': return <SignInScreen />;
