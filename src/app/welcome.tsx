@@ -2,7 +2,9 @@ import { Image } from 'expo-image';
 import { SymbolView } from 'expo-symbols';
 import { goTo } from '@/components/safesphere/ui';
 import { StatusBar } from 'expo-status-bar';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect } from 'react';
+import { useSafeSphereDemo } from '@/components/safesphere/state';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 const colors = {
@@ -15,6 +17,12 @@ const colors = {
 };
 
 export default function WelcomeScreen() {
+  const { user, authReady } = useSafeSphereDemo();
+  useEffect(() => { if (authReady && user) goTo('home', true); }, [authReady, user]);
+
+  if (!authReady || user) {
+    return <SafeAreaView style={[styles.safeArea, styles.loading]}><ActivityIndicator color={colors.teal} /><Text style={styles.subtitle}>Restoring your account…</Text></SafeAreaView>;
+  }
   const openChoice = (action: 'sign-in' | 'create-account') => {
     goTo(action);
   };
@@ -97,6 +105,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.background,
   },
+  loading: { alignItems: 'center', justifyContent: 'center', gap: 12 },
   page: {
     flexGrow: 1,
     paddingHorizontal: 22,

@@ -1,5 +1,6 @@
 import { Stack } from 'expo-router';
 
+import '@/features/location/background-journey';
 import { SafeSphereProvider } from '@/components/safesphere/state';
 
 const NAVY = '#091321';

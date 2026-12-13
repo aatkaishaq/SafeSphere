@@ -1,6 +1,7 @@
 import { useSafeSphereDemo, type ThemePalette } from './state';
 import { useMemo, useState } from 'react';
 import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { authErrorMessage, resetPassword, signIn } from '@/services/auth';
 
 import { BrandHeader, Field, goTo, Heading, LinkButton, PrimaryButton, ScreenPage, Surface } from './ui';
 
@@ -19,16 +20,21 @@ export function SignInScreen() {
         <Field label="Password" placeholder="Enter your password" value={password} onChangeText={setPassword} secureTextEntry />
         <LinkButton
           label="Forgot password?"
-          onPress={() => Alert.alert('Password reset', 'Password reset will be connected when account services are added.')}
+          onPress={async () => {
+            if (!email.trim()) { Alert.alert('Enter your email', 'Add the email address for your account first.'); return; }
+            try { await resetPassword(email); Alert.alert('Check your inbox', 'If an account exists for that email, Firebase has sent a password reset link.'); }
+            catch (error) { Alert.alert('Could not send reset link', authErrorMessage(error)); }
+          }}
         />
         <PrimaryButton
           label="Sign in"
-          onPress={() => {
+          onPress={async () => {
             if (!email.trim() || !password) {
               Alert.alert('Enter your details', 'Add your email address and password to continue.');
               return;
             }
-            goTo('home', true);
+            try { await signIn(email, password); goTo('home', true); }
+            catch (error) { Alert.alert('Could not sign in', authErrorMessage(error)); }
           }}
         />
         <View style={styles.promptRow}>
@@ -55,7 +61,7 @@ export function CreateAccountScreen() {
   const [confirmation, setConfirmation] = useState('');
   const [accepted, setAccepted] = useState(false);
 
-  const submit = () => {
+  const submit = async () => {
     if (!name.trim() || !email.trim() || !phone.trim() || !password || !confirmation) {
       Alert.alert('Complete the form', 'Fill in each field to create your demo account.');
       return;
@@ -68,13 +74,12 @@ export function CreateAccountScreen() {
       Alert.alert('Please agree to continue', 'Review and accept the Terms of Service and Privacy Policy.');
       return;
     }
-    setProfile({
-      name: name.trim(),
-      email: email.trim(),
-      phone: phone.trim(),
-      photoUri: profile.photoUri,
-    });
-    goTo('home', true);
+    try {
+      const { signUp } = await import('@/services/auth');
+      await signUp({ name, email, phone, password });
+      setProfile({ name: name.trim(), email: email.trim(), phone: phone.trim(), photoUri: profile.photoUri });
+      goTo('home', true);
+    } catch (error) { Alert.alert('Could not create account', authErrorMessage(error)); }
   };
 
   return (

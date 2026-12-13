@@ -12,7 +12,7 @@ export function NotificationsScreen() {
   return (
     <ScreenPage>
       <BrandHeader back />
-      <Heading title="Notifications" subtitle="Choose which safety updates you want to see in this demo." />
+      <Heading title="Notifications" subtitle="Choose which live safety updates to show in SafeSphere." />
       <Surface style={styles.preferenceRow}>
         <View style={styles.preferenceCopy}>
           <Text style={styles.title}>Journey updates</Text>
@@ -37,7 +37,7 @@ export function NotificationsScreen() {
           trackColor={{ false: activePalette.border, true: activePalette.teal }}
         />
       </Surface>
-      <Text style={styles.note}>These preferences are saved for this session only. Push notifications are not connected in the prototype.</Text>
+      <Text style={styles.note}>With the free Firebase plan, live updates appear in SafeSphere while the recipient is online. Notifications while the app is closed require a separate message-sending server.</Text>
     </ScreenPage>
   );
 }
@@ -52,15 +52,15 @@ export function HelpSupportScreen() {
       <Heading title="Help & support" subtitle="Quick answers about using SafeSphere." />
       <Surface style={styles.helpCard}>
         <Text style={styles.title}>How does journey sharing work?</Text>
-        <Text style={styles.copy}>Choose a destination, select trusted contacts, and start a journey to share your progress in this demo.</Text>
+        <Text style={styles.copy}>Search OpenStreetMap places, review a road route, then share your active journey with accepted contacts.</Text>
       </Surface>
       <Surface style={styles.helpCard}>
         <Text style={styles.title}>What happens when I send an SOS?</Text>
-        <Text style={styles.copy}>The prototype shows a confirmation flow. It does not send a real alert or contact emergency services.</Text>
+        <Text style={styles.copy}>An SOS shares your current location with accepted contacts in the app. It does not contact emergency services.</Text>
       </Surface>
       <Surface style={styles.helpCard}>
         <Text style={styles.title}>Is location tracking live?</Text>
-        <Text style={styles.copy}>No. Routes and location updates are simulated. Do not rely on this prototype for emergency response.</Text>
+        <Text style={styles.copy}>Location sharing can continue in the background when you grant location permission. The operating system may stop it if you force close SafeSphere.</Text>
       </Surface>
       <LinkButton label="Open trusted contacts" onPress={() => goTo('contacts')} />
     </ScreenPage>

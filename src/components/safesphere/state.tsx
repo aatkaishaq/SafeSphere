@@ -1,5 +1,13 @@
-import { createContext, useContext, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
+import type { User } from 'firebase/auth';
+import { subscribeToAuth } from '@/services/auth';
+import { getProfile } from '@/services/profiles';
+import { listContacts, subscribeToAcceptedOutgoingInvitations, subscribeToIncomingInvitations, type SavedTrustedContact } from '@/services/contacts';
+import type { DrivingRoute, MapDestination } from '@/services/maps';
+import { subscribeToSharedJourneys, subscribeToSharedJourneyAlerts, type SharedJourneyAlert } from '@/services/journeys';
+import { subscribeToSharedSosAlerts, type SharedSosAlert } from '@/services/safety';
+import { getNotificationPreferences, saveNotificationPreference } from '@/services/preferences';
 
 export type ThemeName = 'dark' | 'light' | 'pink';
 
@@ -48,10 +56,14 @@ export type TrustedContact = {
   phone: string;
   email: string;
   photoUri?: string | null;
+  id?: string;
+  status?: 'pending' | 'accepted';
+  contactUid?: string;
 };
 
 export type ContactInvitation = {
   id: string;
+  fromUid?: string;
   name: string;
   relationship: string;
   email: string;
@@ -60,6 +72,7 @@ export type ContactInvitation = {
 
 export type SharedJourney = {
   id: string;
+  ownerUid?: string;
   traveller: string;
   origin: string;
   destination: string;
@@ -67,6 +80,10 @@ export type SharedJourney = {
   remaining: string;
   status: 'active' | 'completed';
   sosActive: boolean;
+  destinationPlaceId?: string;
+  latestLocation?: { latitude: number; longitude: number; accuracy: number | null; timestamp: number } | null;
+  destinationLocation?: { latitude: number; longitude: number };
+  deviationAt?: Date | null;
   travellerPhotoUri?: string | null;
 };
 
@@ -83,8 +100,15 @@ type AlertPreferences = {
 };
 
 type DemoState = {
+  user: User | null;
+  authReady: boolean;
+  refreshContacts: () => Promise<void>;
   destination: string;
   setDestination: (value: string) => void;
+  selectedDestination: MapDestination | null;
+  setSelectedDestination: (value: MapDestination | null) => void;
+  plannedRoute: DrivingRoute | null;
+  setPlannedRoute: (value: DrivingRoute | null) => void;
   contacts: TrustedContact[];
   addContact: (contact: TrustedContact) => void;
   profile: ProfileInfo;
@@ -98,13 +122,18 @@ type DemoState = {
   declineInvitation: (id: string) => void;
   sharedContacts: ContactInvitation[];
   sharedJourneys: SharedJourney[];
+  incomingJourneyAlerts: SharedJourneyAlert[];
+  incomingSosAlerts: SharedSosAlert[];
   selectedSharedJourney: SharedJourney | null;
   selectSharedJourney: (id: string) => void;
-  setSharedJourneySos: (id: string, active: boolean) => void;
   locationAllowed: boolean;
   setLocationAllowed: (value: boolean) => void;
   ownJourneyActive: boolean;
   setOwnJourneyActive: (value: boolean) => void;
+  journeySharedWithUids: string[];
+  setJourneySharedWithUids: (uids: string[]) => void;
+  activeJourneyId: string | null;
+  setActiveJourneyId: (id: string | null) => void;
   arrived: boolean;
   setArrived: (value: boolean) => void;
   theme: ThemeName;
@@ -116,27 +145,22 @@ const DemoStateContext = createContext<DemoState | null>(null);
 
 export function SafeSphereProvider({ children }: { children: ReactNode }) {
   const [destination, setDestination] = useState('Packages Mall');
-  const [contacts, setContacts] = useState<TrustedContact[]>([
-    { name: 'Ammi', relationship: 'Primary contact', phone: '+92 3XX XXXXXXX', email: 'ammi@example.com' },
-    { name: 'Abu', relationship: 'Family', phone: '+92 3XX XXXXXXX', email: 'abu@example.com' },
-    { name: 'Sara Khan', relationship: 'Friend', phone: '+92 3XX XXXXXXX', email: 'sara@example.com' },
-  ]);
-  const [profile, setProfile] = useState<ProfileInfo>({
-    name: 'Aatka Ishaq',
-    email: 'aatka@example.com',
-    phone: '',
-    photoUri: null,
-  });
+  const [selectedDestination, setSelectedDestination] = useState<MapDestination | null>(null);
+  const [plannedRoute, setPlannedRoute] = useState<DrivingRoute | null>(null);
+  const [contacts, setContacts] = useState<SavedTrustedContact[]>([]);
+  const [profile, setProfile] = useState<ProfileInfo>({ name: '', email: '', phone: '', photoUri: null });
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [alertPreferences, setAlertPreferences] = useState<AlertPreferences>({
     journeyUpdates: true,
     sosAlerts: true,
   });
   const [pendingContact, setPendingContact] = useState<TrustedContact | null>(null);
-  const [incomingInvitations, setIncomingInvitations] = useState<ContactInvitation[]>([
-    { id: 'invite-hamza', name: 'Hamza Ali', relationship: 'Friend', email: 'hamza@example.com' },
-  ]);
-  const [sharedContacts, setSharedContacts] = useState<ContactInvitation[]>([]);
-  const [sharedJourneys, setSharedJourneys] = useState<SharedJourney[]>([
+  const [incomingInvitations, setIncomingInvitations] = useState<ContactInvitation[]>([]);
+  const [sharedJourneys, setSharedJourneys] = useState<SharedJourney[]>([]);
+  const [incomingJourneyAlerts, setIncomingJourneyAlerts] = useState<SharedJourneyAlert[]>([]);
+  const [incomingSosAlerts, setIncomingSosAlerts] = useState<SharedSosAlert[]>([]);
+  /*
     {
       id: 'journey-sara',
       traveller: 'Sara Khan',
@@ -147,24 +171,82 @@ export function SafeSphereProvider({ children }: { children: ReactNode }) {
       status: 'active',
       sosActive: false,
     },
-  ]);
-  const [selectedSharedJourneyId, setSelectedSharedJourneyId] = useState('journey-sara');
+  */
+  const [selectedSharedJourneyId, setSelectedSharedJourneyId] = useState('');
   const [locationAllowed, setLocationAllowed] = useState(false);
   const [ownJourneyActive, setOwnJourneyActive] = useState(false);
+  const [journeySharedWithUids, setJourneySharedWithUids] = useState<string[]>([]);
+  const [activeJourneyId, setActiveJourneyId] = useState<string | null>(null);
   const [arrived, setArrived] = useState(false);
   const [theme, setTheme] = useState<ThemeName>('light');
 
+  useEffect(() => {
+    let generation = 0;
+    const unsubscribe = subscribeToAuth(async (nextUser) => {
+      const currentGeneration = ++generation;
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
+        setProfile({ name: '', email: '', phone: '', photoUri: null });
+        setContacts([]);
+        setAlertPreferences({ journeyUpdates: true, sosAlerts: true });
+        setSharedJourneys([]);
+        setIncomingJourneyAlerts([]);
+        setIncomingSosAlerts([]);
+        setIncomingInvitations([]);
+        return;
+      }
+      try {
+        const [saved, savedContacts, savedPreferences] = await Promise.all([
+          getProfile(nextUser.uid), listContacts(nextUser.uid), getNotificationPreferences(nextUser.uid),
+        ]);
+        if (currentGeneration !== generation) return;
+        setProfile(saved ?? { name: nextUser.displayName ?? '', email: nextUser.email ?? '', phone: '', photoUri: null });
+        setContacts(savedContacts);
+        setAlertPreferences(savedPreferences);
+      } catch {
+        if (currentGeneration === generation) setProfile({ name: nextUser.displayName ?? '', email: nextUser.email ?? '', phone: '', photoUri: null });
+      }
+    });
+    return () => { generation += 1; unsubscribe(); };
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const stopJourneys = subscribeToSharedJourneys(user.uid, setSharedJourneys);
+    const stopInvitations = subscribeToIncomingInvitations(user.uid, setIncomingInvitations);
+    const stopAcceptedInvitations = subscribeToAcceptedOutgoingInvitations(user.uid, setContacts);
+    const stopJourneyAlerts = subscribeToSharedJourneyAlerts(user.uid, setIncomingJourneyAlerts);
+    const stopSosAlerts = subscribeToSharedSosAlerts(user.uid, setIncomingSosAlerts);
+    return () => { stopJourneys(); stopInvitations(); stopAcceptedInvitations(); stopJourneyAlerts(); stopSosAlerts(); };
+  }, [user]);
+
+  const refreshContacts = useCallback(async () => {
+    if (user) setContacts(await listContacts(user.uid));
+  }, [user]);
+  const acceptedContacts = contacts.filter((contact) => contact.status === 'accepted' && contact.contactUid).map((contact) => ({
+    id: contact.contactUid!, name: contact.name, relationship: contact.relationship, email: contact.email, photoUri: contact.photoUri,
+  }));
+
   const value = useMemo(
     () => ({
+      user,
+      authReady,
+      refreshContacts,
       destination,
       setDestination,
+      selectedDestination,
+      setSelectedDestination,
+      plannedRoute,
+      setPlannedRoute,
       contacts,
-      addContact: (contact: TrustedContact) => setContacts((current) => [...current, contact]),
+      addContact: (contact: TrustedContact) => setContacts((current) => [...current, { ...contact, id: `${Date.now()}`, status: 'pending' }]),
       profile,
       setProfile,
       alertPreferences,
       setAlertPreference: (key: keyof AlertPreferences, enabled: boolean) => {
         setAlertPreferences((current) => ({ ...current, [key]: enabled }));
+        if (user) void saveNotificationPreference(user.uid, key, enabled).catch(() => undefined);
       },
       pendingContact,
       setPendingContact,
@@ -173,29 +255,29 @@ export function SafeSphereProvider({ children }: { children: ReactNode }) {
         const invitation = incomingInvitations.find((item) => item.id === id);
         if (!invitation) return;
         setIncomingInvitations((current) => current.filter((item) => item.id !== id));
-        setSharedContacts((current) => current.some((item) => item.id === id) ? current : [...current, invitation]);
       },
       declineInvitation: (id: string) => setIncomingInvitations((current) => current.filter((item) => item.id !== id)),
-      sharedContacts,
+      sharedContacts: acceptedContacts,
       sharedJourneys,
+      incomingJourneyAlerts,
+      incomingSosAlerts,
       selectedSharedJourney: sharedJourneys.find((journey) => journey.id === selectedSharedJourneyId) ?? null,
       selectSharedJourney: (id: string) => setSelectedSharedJourneyId(id),
-      setSharedJourneySos: (id: string, active: boolean) => {
-        setSharedJourneys((current) =>
-          current.map((journey) => journey.id === id ? { ...journey, sosActive: active } : journey)
-        );
-      },
       locationAllowed,
       setLocationAllowed,
       ownJourneyActive,
       setOwnJourneyActive,
+      journeySharedWithUids,
+      setJourneySharedWithUids,
+      activeJourneyId,
+      setActiveJourneyId,
       arrived,
       setArrived,
       theme,
       setTheme,
       palette: themePalettes[theme],
     }),
-    [destination, contacts, profile, alertPreferences, pendingContact, incomingInvitations, sharedContacts, sharedJourneys, selectedSharedJourneyId, locationAllowed, ownJourneyActive, arrived, theme]
+    [user, authReady, refreshContacts, destination, selectedDestination, plannedRoute, contacts, profile, alertPreferences, pendingContact, incomingInvitations, acceptedContacts, sharedJourneys, incomingJourneyAlerts, incomingSosAlerts, selectedSharedJourneyId, locationAllowed, ownJourneyActive, journeySharedWithUids, activeJourneyId, arrived, theme]
   );
 
   return <DemoStateContext.Provider value={value}>{children}</DemoStateContext.Provider>;

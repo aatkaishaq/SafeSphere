@@ -1,11 +1,20 @@
 import { useLocalSearchParams } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import * as Location from 'expo-location';
 
 import { useSafeSphereDemo, type ThemePalette } from './state';
-import { Badge, BrandHeader, goTo, Heading, LinkButton, PrimaryButton, RouteArtwork, ScreenPage, Surface } from './ui';
+import { Badge, BrandHeader, goTo, Heading, LinkButton, PrimaryButton, ScreenPage, Surface } from './ui';
 import { UserAvatar } from './user-avatar';
+import { useJourneyLocation, type JourneyFix } from '@/features/location/use-journey-location';
+import { startBackgroundJourneyTracking, stopBackgroundJourneyTracking } from '@/features/location/background-journey';
+import { DEMO_DESTINATIONS, findDemoDestination } from '@/features/map/destinations';
+import { distanceFromRouteMeters, distanceToDestinationMeters } from '@/features/map/geometry';
+import { JourneyMap } from '../../features/map/journey-map';
+import { getDrivingRoute, getPlace, searchPlaces, type MapDestination, type PlaceSuggestion } from '@/services/maps';
+import { createJourney, finishJourney as finishCloudJourney, listJourneyHistory, updateJourneyLocation } from '@/services/journeys';
+import { raiseJourneyAlert } from '@/services/safety';
 
 export function TravellerDashboardScreen() {
   const activePalette = useSafeSphereDemo().palette;
@@ -71,10 +80,10 @@ export function TravellerDashboardScreen() {
       <Pressable onPress={() => goTo('history')}>
         <Surface style={styles.recentCard}>
           <View>
-            <Text style={styles.cardTitle}>Home • Gulberg</Text>
-            <Text style={styles.bodyMuted}>Yesterday · Arrived safely</Text>
+            <Text style={styles.cardTitle}>No saved journeys yet</Text>
+            <Text style={styles.bodyMuted}>Completed journeys will appear here.</Text>
           </View>
-          <Badge label="COMPLETED" />
+          <Badge label="NONE" />
         </Surface>
       </Pressable>
 
@@ -95,18 +104,37 @@ export function TravellerDashboardScreen() {
 export function DestinationScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { destination, setDestination } = useSafeSphereDemo();
+  const { destination, setDestination, setSelectedDestination, setPlannedRoute } = useSafeSphereDemo();
   const [query, setQuery] = useState('');
-  const saved = [
-    { icon: '⌂', name: 'Home', address: 'Gulberg III, Lahore' },
-    { icon: '▣', name: 'University', address: 'Quaid-e-Azam Campus' },
-  ];
-  const recent = ['Packages Mall, Lahore', 'Liberty Market, Lahore', 'Model Town, Lahore'];
-  const choose = (value: string) => {
-    setDestination(value.replace(', Lahore', ''));
+  const [suggestions, setSuggestions] = useState<PlaceSuggestion[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
+  const saved = DEMO_DESTINATIONS.slice(0, 2);
+  useEffect(() => {
+    if (query.trim().length < 3) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      setSearching(true);
+      void searchPlaces(query.trim())
+        .then((places) => { if (active) { setSuggestions(places); setSearchError(null); } })
+        .catch((error: unknown) => { if (active) setSearchError(error instanceof Error ? error.message : 'Place search is unavailable.'); })
+        .finally(() => { if (active) setSearching(false); });
+    }, 1000);
+    return () => { active = false; clearTimeout(timer); };
+  }, [query]);
+  const choose = async (place: MapDestination | PlaceSuggestion) => {
+    try {
+      const resolved = 'latitude' in place ? place : await getPlace(place.placeId);
+      setSelectedDestination(resolved);
+      setPlannedRoute(null);
+      setDestination(resolved.name);
+    } catch (error) {
+      Alert.alert('Could not load destination', error instanceof Error ? error.message : 'Try another result.');
+      return;
+    }
     goTo('route-preview');
   };
-  const filtered = recent.filter((place) => place.toLowerCase().includes(query.toLowerCase()));
+  const filtered = DEMO_DESTINATIONS.filter((place) => `${place.name} ${place.address}`.toLowerCase().includes(query.trim().toLowerCase()));
 
   return (
     <ScreenPage>
@@ -116,37 +144,34 @@ export function DestinationScreen() {
         <Text style={styles.searchIcon}>⌕</Text>
         <TextInput
           value={query}
-          onChangeText={setQuery}
+          onChangeText={(value) => { setQuery(value); setSuggestions([]); setSearchError(null); setSearching(false); }}
           placeholder="Search destination or address"
           placeholderTextColor={activePalette.muted}
           style={styles.searchInput}
           returnKeyType="search"
-          onSubmitEditing={() => query.trim() && choose(query.trim())}
+          onSubmitEditing={() => { if (suggestions.length === 1) void choose(suggestions[0]); else if (filtered.length === 1) void choose(filtered[0]); }}
         />
       </View>
       <Text style={styles.sectionLabel}>SAVED PLACES</Text>
       {saved.map((place) => (
-        <Pressable key={place.name} onPress={() => choose(place.name)} style={styles.placeRow}>
-          <Text style={styles.placeIcon}>{place.icon}</Text>
+        <Pressable key={place.id} onPress={() => void choose(place)} style={styles.placeRow}>
+          <Text style={styles.placeIcon}>⌖</Text>
           <View>
             <Text style={styles.cardTitle}>{place.name}</Text>
             <Text style={styles.bodyMuted}>{place.address}</Text>
           </View>
         </Pressable>
       ))}
-      <Text style={styles.sectionLabel}>RECENT SEARCHES</Text>
-      {filtered.map((place) => (
-        <Pressable key={place} onPress={() => choose(place)} style={styles.recentSearch}>
+      <Text style={styles.sectionLabel}>{query.trim().length >= 3 ? 'OPENSTREETMAP RESULTS' : 'POPULAR IN LAHORE'}</Text>
+      {searching ? <Text style={styles.bodyMuted}>Searching OpenStreetMap…</Text> : null}
+      {(query.trim().length >= 3 ? suggestions : filtered).map((place) => (
+        <Pressable key={'placeId' in place ? place.placeId : place.id} onPress={() => void choose(place)} style={styles.recentSearch}>
           <Text style={styles.searchClock}>◷</Text>
-          <Text style={styles.bodyText}>{place}</Text>
+          <View><Text style={styles.bodyText}>{place.name}</Text><Text style={styles.bodyMuted}>{place.address}</Text></View>
         </Pressable>
       ))}
-      {query.length > 0 && filtered.length === 0 ? (
-        <Pressable onPress={() => choose(query.trim())} style={styles.recentSearch}>
-          <Text style={styles.searchClock}>⌕</Text>
-          <Text style={styles.bodyText}>Use “{query.trim()}” as the destination</Text>
-        </Pressable>
-      ) : null}
+      {query.trim().length >= 3 && searchError ? <Text style={styles.redText}>{searchError}</Text> : null}
+      {query.trim().length >= 3 && !searching && suggestions.length === 0 && !searchError ? <Text style={styles.helperText}>No places found. Try a different search.</Text> : null}
       {destination ? <Text style={styles.currentDestination}>Last destination: {destination}</Text> : null}
     </ScreenPage>
   );
@@ -155,47 +180,67 @@ export function DestinationScreen() {
 export function RoutePreviewScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { destination, locationAllowed, setOwnJourneyActive, setArrived, contacts } = useSafeSphereDemo();
-  const [shared, setShared] = useState(['Ammi', 'Abu']);
-  const toggle = (name: string) => setShared((list) => list.includes(name) ? list.filter((item) => item !== name) : [...list, name]);
+  const { destination, selectedDestination: savedDestination, plannedRoute, setPlannedRoute, setArrived, contacts, setJourneySharedWithUids } = useSafeSphereDemo();
+  const selectedDestination = savedDestination ?? findDemoDestination(destination);
+  const [origin, setOrigin] = useState<JourneyFix | null>(null);
+  const [routeLoading, setRouteLoading] = useState(true);
+  const [routeError, setRouteError] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const permission = await Location.requestForegroundPermissionsAsync();
+        if (permission.status !== 'granted') throw new Error('Allow location access to calculate a route from your current position.');
+        const current = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+        const start = { latitude: current.coords.latitude, longitude: current.coords.longitude, accuracy: current.coords.accuracy, timestamp: current.timestamp };
+        if (!active) return;
+        setOrigin(start);
+        const route = await getDrivingRoute(start, selectedDestination);
+        if (active) { setPlannedRoute(route); setRouteError(null); }
+      } catch (error) {
+        if (active) { setRouteError(error instanceof Error ? error.message : 'Could not calculate this route.'); setPlannedRoute(null); }
+      } finally { if (active) setRouteLoading(false); }
+    })();
+    return () => { active = false; };
+  }, [selectedDestination, selectedDestination.placeId, selectedDestination.latitude, selectedDestination.longitude, setPlannedRoute]);
+  const acceptedContacts = contacts.filter((contact) => contact.status === 'accepted' && contact.contactUid);
+  const [shared, setShared] = useState<string[]>([]);
+  const toggle = (uid: string) => {
+    if (shared.includes(uid)) { setShared((list) => list.filter((item) => item !== uid)); return; }
+    if (shared.length >= 5) { Alert.alert('Maximum reached', 'A journey can be shared with up to five trusted contacts on the free plan.'); return; }
+    setShared((list) => [...list, uid]);
+  };
   const start = () => {
-    if (!shared.length) {
-      Alert.alert('Choose a trusted contact', 'Select at least one person to share this journey with.');
-      return;
-    }
     setArrived(false);
-    if (locationAllowed) {
-      setOwnJourneyActive(true);
-      goTo('active-journey');
-    } else {
-      goTo('location-permission?returnTo=active-journey');
-    }
+    setJourneySharedWithUids(shared);
+    goTo('location-permission?returnTo=active-journey');
   };
 
   return (
     <ScreenPage>
       <BrandHeader back />
       <Heading title="Your route is ready" subtitle="Review the journey before sharing it." />
-      <RouteArtwork style={styles.previewMap} />
+      <JourneyMap destination={selectedDestination} fix={origin} route={plannedRoute} />
+      <Text style={styles.helperText}>{routeError ?? (routeLoading ? 'Getting your current location and road route…' : 'OpenStreetMap road directions · estimated travel time')}</Text>
       <Surface style={styles.destinationCard}>
         <View style={styles.destinationCopy}>
-          <Text style={styles.cardTitle}>{destination}</Text>
-          <Text style={styles.bodyMuted}>{destination === 'Packages Mall' ? 'Walton Road, Lahore' : 'Lahore'}</Text>
-          <Badge label="FASTEST ROUTE" />
+          <Text style={styles.cardTitle}>{selectedDestination.name}</Text>
+          <Text style={styles.bodyMuted}>{selectedDestination.address}</Text>
+          <Badge label={plannedRoute ? 'ROAD ROUTE' : 'ROUTE UNAVAILABLE'} />
         </View>
         <View style={styles.tripStats}>
-          <Text style={styles.statValue}>24 min</Text>
-          <Text style={styles.bodyMuted}>8.4 km</Text>
+          <Text style={styles.statValue}>{plannedRoute ? `${Math.max(1, Math.round(plannedRoute.durationSeconds / 60))} min` : 'ETA —'}</Text>
+          <Text style={styles.bodyMuted}>{plannedRoute ? `${(plannedRoute.distanceMeters / 1000).toFixed(1)} km` : 'Distance —'}</Text>
         </View>
       </Surface>
       <Text style={styles.sectionLabel}>SHARE JOURNEY WITH</Text>
       <View style={styles.contactChoices}>
-        {contacts.map((contact) => {
-          const selected = shared.includes(contact.name);
+        {acceptedContacts.map((contact) => {
+          const selected = Boolean(contact.contactUid && shared.includes(contact.contactUid));
           return (
             <Pressable
               key={contact.email || contact.name}
-              onPress={() => toggle(contact.name)}
+              onPress={() => contact.contactUid && toggle(contact.contactUid)}
               style={[styles.contactChip, selected && styles.contactChipSelected]}>
               <UserAvatar name={contact.name} photoUri={contact.photoUri} size={26} />
               <Text style={[styles.contactChipText, selected && styles.contactChipTextSelected]}>{contact.name} {selected ? '✓' : '+'}</Text>
@@ -203,8 +248,8 @@ export function RoutePreviewScreen() {
           );
         })}
       </View>
-      <Text style={styles.helperText}>Selected contacts can see your route and live progress.</Text>
-      <PrimaryButton label="Start journey" tone="teal" onPress={start} />
+      <Text style={styles.helperText}>{acceptedContacts.length ? 'Only contacts who accepted an account invitation can be selected.' : 'Contacts are pending until they accept from their own authenticated account. This journey will stay private to your account for now.'}</Text>
+      <PrimaryButton label="Start journey" tone="teal" disabled={routeLoading || !plannedRoute || !origin} onPress={start} />
     </ScreenPage>
   );
 }
@@ -212,31 +257,90 @@ export function RoutePreviewScreen() {
 export function ActiveJourneyScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { destination, setArrived, setOwnJourneyActive, profile } = useSafeSphereDemo();
-  const finishJourney = (arrivedSafely: boolean) => {
+  const { destination, selectedDestination: savedDestination, plannedRoute, setArrived, setOwnJourneyActive, profile, ownJourneyActive, journeySharedWithUids, setActiveJourneyId } = useSafeSphereDemo();
+  const selectedDestination = savedDestination ?? findDemoDestination(destination);
+  const [journeyId, setJourneyId] = useState<string | null>(null);
+  const [journeyError, setJourneyError] = useState<string | null>(null);
+  const [locationSynced, setLocationSynced] = useState(false);
+  const [backgroundTracking, setBackgroundTracking] = useState(false);
+  const deviationReported = useRef(false);
+  const arrivalReported = useRef(false);
+  const { fix, error: locationError } = useJourneyLocation(ownJourneyActive);
+  useEffect(() => {
+    if (!ownJourneyActive || journeyId || !plannedRoute) return;
+    let active = true;
+    void createJourney({ destination, destinationPlaceId: selectedDestination.placeId, destinationLocation: { latitude: selectedDestination.latitude, longitude: selectedDestination.longitude }, ownerName: profile.name || 'SafeSphere user', sharedWithUids: journeySharedWithUids })
+      .then((id) => {
+        if (!active) return;
+        setJourneyId(id);
+        setActiveJourneyId(id);
+        void startBackgroundJourneyTracking({ id, destination: { latitude: selectedDestination.latitude, longitude: selectedDestination.longitude }, route: plannedRoute })
+          .then(setBackgroundTracking)
+          .catch(() => setBackgroundTracking(false));
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setJourneyError(error instanceof Error ? error.message : 'Could not start journey sharing.');
+        setOwnJourneyActive(false);
+      });
+    return () => { active = false; };
+  }, [destination, journeySharedWithUids, journeyId, ownJourneyActive, plannedRoute, selectedDestination.latitude, selectedDestination.longitude, selectedDestination.placeId, profile.name, setOwnJourneyActive, setActiveJourneyId]);
+  const lastWrite = useRef(0);
+  useEffect(() => {
+    if (!journeyId || !fix || Date.now() - lastWrite.current < 10_000) return;
+    lastWrite.current = Date.now();
+    void updateJourneyLocation(journeyId, fix)
+      .then(() => setLocationSynced(true))
+      .catch((error: unknown) => { setLocationSynced(false); setJourneyError(error instanceof Error ? error.message : 'Location could not be shared.'); });
+  }, [fix, journeyId]);
+  useEffect(() => {
+    if (!journeyId || !fix || !plannedRoute || (fix.accuracy ?? 999) > 80 || arrivalReported.current) return;
+    const deviationMeters = distanceFromRouteMeters(fix, plannedRoute);
+    if (deviationMeters > 120 && !deviationReported.current) {
+      deviationReported.current = true;
+      void raiseJourneyAlert(journeyId, 'deviation').catch((error: unknown) => setJourneyError(error instanceof Error ? error.message : 'Route deviation alert could not be sent.'));
+    } else if (deviationMeters < 70) deviationReported.current = false;
+    if (distanceToDestinationMeters(fix, selectedDestination) <= 75) {
+      arrivalReported.current = true;
+      void raiseJourneyAlert(journeyId, 'arrived').then(() => {
+        void stopBackgroundJourneyTracking();
+        setArrived(true);
+        setOwnJourneyActive(false);
+        setActiveJourneyId(null);
+        goTo('journey-complete', true);
+      }).catch((error: unknown) => { arrivalReported.current = false; setJourneyError(error instanceof Error ? error.message : 'Arrival could not be recorded.'); });
+    }
+  }, [fix, journeyId, plannedRoute, selectedDestination, setActiveJourneyId, setArrived, setOwnJourneyActive]);
+  const finishJourney = async (arrivedSafely: boolean) => {
+    if (journeyId) {
+      try { await finishCloudJourney(journeyId, arrivedSafely); }
+      catch (error) { Alert.alert('Could not stop sharing', error instanceof Error ? error.message : 'Try again when you have a connection.'); return; }
+    }
+    await stopBackgroundJourneyTracking().catch(() => undefined);
     setArrived(arrivedSafely);
     setOwnJourneyActive(false);
+    setActiveJourneyId(null);
     goTo('journey-complete');
   };
   const endJourney = () => {
     Alert.alert(
       'Stop sharing this journey?',
-      'Your trusted contacts will no longer see your live location.',
+      'People selected for this journey will no longer see your latest location.',
       [
         { text: 'Keep sharing', style: 'cancel' },
-        { text: 'Stop sharing', style: 'destructive', onPress: () => finishJourney(false) },
+        { text: 'Stop sharing', style: 'destructive', onPress: () => { void finishJourney(false); } },
       ]
     );
   };
   return (
     <ScreenPage contentStyle={styles.activePage}>
       <View style={styles.activeMap}>
-      <RouteArtwork style={styles.activeRoute} variant="full" />
+        <JourneyMap destination={selectedDestination} fix={fix} route={plannedRoute} mode="active" />
         <View style={styles.liveCard}>
           <View style={styles.liveIdentity}>
             <UserAvatar name={profile.name} photoUri={profile.photoUri} size={38} />
             <View style={styles.liveIdentityCopy}>
-              <Badge label="LIVE SHARING" />
+              <Badge label={journeyId && fix && locationSynced ? 'LIVE LOCATION' : 'STARTING'} />
               <Text style={styles.bodyText}>On your way to {destination}</Text>
             </View>
           </View>
@@ -246,16 +350,18 @@ export function ActiveJourneyScreen() {
         </View>
       </View>
       <View style={styles.journeyPanel}>
-        <Text style={styles.sectionLabel}>ESTIMATED ARRIVAL</Text>
-        <Text style={styles.eta}>7:42 PM</Text>
-        <Text style={styles.bodyMuted}>6.2 km remaining · 18 min</Text>
-        <View style={styles.progressTrack}><View style={styles.progressFill} /></View>
-        <Badge label="Shared with 2 contacts" />
+        <Text style={styles.sectionLabel}>JOURNEY STATUS</Text>
+        <Text style={styles.eta}>{backgroundTracking ? 'Tracking in the background' : 'Tracking while SafeSphere is open'}</Text>
+        {!backgroundTracking ? <Text style={styles.bodyMuted}>Allow background location to keep sharing when you switch apps.</Text> : null}
+        <Text style={styles.bodyMuted}>{plannedRoute ? `ETA ${Math.max(1, Math.round(plannedRoute.durationSeconds / 60))} min · ${(plannedRoute.distanceMeters / 1000).toFixed(1)} km planned` : 'Route estimate unavailable.'}</Text>
+        {fix ? <Text style={styles.bodyMuted}>Location {fix.latitude.toFixed(4)}, {fix.longitude.toFixed(4)} · ±{Math.round(fix.accuracy ?? 0)} m</Text> : null}
+        {locationError || journeyError ? <Text style={styles.redText}>{locationError ?? journeyError}</Text> : null}
+        {journeyError ? <LinkButton label="Back to journey setup" onPress={() => goTo('route-preview', true)} /> : null}
+        <Badge label={`Shared with ${journeySharedWithUids.length} accepted contacts`} />
         <View style={styles.activeActions}>
-          <PrimaryButton label="I've arrived" tone="teal" onPress={() => finishJourney(true)} />
-          <PrimaryButton label="Stop sharing" outline onPress={endJourney} />
+          <PrimaryButton label="I've arrived" tone="teal" disabled={!journeyId} onPress={() => { void finishJourney(true); }} />
+          <PrimaryButton label="Stop sharing" outline disabled={!journeyId} onPress={endJourney} />
         </View>
-        <LinkButton label="Simulate a route change" onPress={() => goTo('route-alert')} />
       </View>
     </ScreenPage>
   );
@@ -288,10 +394,7 @@ export function JourneyCompleteScreen() {
           <Text style={styles.cardTitle}>{profile.name}</Text>
         </View>
         <Text style={styles.cardTitle}>{destination}</Text>
-        <View style={styles.completionStats}>
-          <View><Text style={styles.statValue}>8.4 km</Text><Text style={styles.sectionLabel}>DISTANCE</Text></View>
-          <View><Text style={styles.statValue}>24 min</Text><Text style={styles.sectionLabel}>DURATION</Text></View>
-        </View>
+        <Text style={styles.bodyMuted}>Route distance and duration are not recorded.</Text>
         <Badge label="SHARING ENDED" />
       </Surface>
       <PrimaryButton label="Back to dashboard" onPress={() => goTo('home', true)} />
@@ -301,8 +404,8 @@ export function JourneyCompleteScreen() {
           onPress={() => goTo(buildJourneySummaryPath({
             destination,
             traveller: profile.name,
-            when: 'Today · 7:42 PM',
-            stats: '8.4 km · 24 min',
+            when: new Date().toLocaleString(),
+            stats: 'Route metrics unavailable',
             kind: 'mine',
           }))}
         />
@@ -314,13 +417,14 @@ export function JourneyCompleteScreen() {
 export function JourneyHistoryScreen() {
   const activePalette = useSafeSphereDemo().palette;
   const styles = useMemo(() => createStyles(activePalette), [activePalette]);
-  const { profile } = useSafeSphereDemo();
-  const rows = [
-    { destination: 'Packages Mall', when: 'Today · 7:42 PM', stats: '8.4 km · 24 min', traveller: profile.name, kind: 'mine' as const },
-    { destination: 'University', when: 'Yesterday · 5:18 PM', stats: '5.2 km · 17 min', traveller: profile.name, kind: 'mine' as const },
-    { destination: 'Gulberg III', when: 'Yesterday · 8:15 PM', stats: '4.1 km · 31 min', traveller: 'Sara Khan', kind: 'shared' as const },
-    { destination: 'Liberty Market', when: '12 Nov · 2:06 PM', stats: '3.1 km · 11 min', traveller: profile.name, kind: 'mine' as const },
-  ];
+  const { profile, user } = useSafeSphereDemo();
+  const [rows, setRows] = useState<{ destination: string; when: string; stats: string; traveller: string; kind: 'mine' | 'shared' }[]>([]);
+  useEffect(() => {
+    let active = true;
+    if (!user) return;
+    void listJourneyHistory(user.uid).then((items) => { if (active) setRows(items); }).catch(() => { if (active) setRows([]); });
+    return () => { active = false; };
+  }, [user]);
   const [filter, setFilter] = useState<'all' | 'mine' | 'shared'>('all');
   const filters = [
     { id: 'all' as const, label: 'ALL JOURNEYS' },
@@ -355,6 +459,7 @@ export function JourneyHistoryScreen() {
           <Text style={styles.rowArrow}>›</Text>
         </Pressable>
       ))}
+      {!filteredRows.length ? <Text style={styles.bodyMuted}>No saved journeys yet.</Text> : null}
     </ScreenPage>
   );
 }
@@ -449,7 +554,6 @@ function createStyles(palette: ThemePalette) {
   helperText: { marginTop: 12, marginBottom: 14, color: palette.muted, fontSize: 11, lineHeight: 16 },
   activePage: { paddingHorizontal: 0, paddingTop: 0, paddingBottom: 0 },
   activeMap: { height: 570, paddingTop: 31, paddingHorizontal: 18, backgroundColor: palette.map },
-  activeRoute: { position: 'absolute', left: 0, right: 0, top: 10, borderRadius: 0 },
   liveCard: { padding: 12, borderRadius: 14, backgroundColor: palette.white, gap: 4 },
   liveIdentity: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   liveIdentityCopy: { flex: 1, gap: 4 },

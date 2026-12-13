@@ -1,0 +1,172 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isUser(uid) { return signedIn() && request.auth.uid == uid; }
+    function contactPath(uid, otherUid) {
+      return /databases/$(database)/documents/users/$(uid)/trustedContacts/$(otherUid);
+    }
+    function accepted(uid, otherUid) {
+      return get(contactPath(uid, otherUid)).data.status == 'accepted';
+    }
+    function mutual(uid, otherUid) {
+      return uid != otherUid && accepted(uid, otherUid) && accepted(otherUid, uid);
+    }
+    function validSharedList(uids) {
+      return uids is list && uids.size() <= 5
+        && (uids.size() < 1 || mutual(request.auth.uid, uids[0]))
+        && (uids.size() < 2 || mutual(request.auth.uid, uids[1]))
+        && (uids.size() < 3 || mutual(request.auth.uid, uids[2]))
+        && (uids.size() < 4 || mutual(request.auth.uid, uids[3]))
+        && (uids.size() < 5 || mutual(request.auth.uid, uids[4]));
+    }
+    function validLocation(location) {
+      return location.latitude is number && location.longitude is number
+        && location.latitude >= -90 && location.latitude <= 90
+        && location.longitude >= -180 && location.longitude <= 180
+        && (location.accuracy == null || location.accuracy is number)
+        && location.timestamp is number;
+    }
+
+    match /users/{uid} {
+      allow read: if isUser(uid);
+      allow create: if isUser(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'email', 'emailLower', 'phone', 'createdAt', 'updatedAt']);
+      allow update: if isUser(uid)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'email', 'emailLower', 'phone', 'updatedAt']);
+      allow delete: if false;
+
+      match /trustedContacts/{contactId} {
+        allow read: if isUser(uid);
+        allow create: if isUser(uid) && request.resource.data.contactUid == contactId
+          && request.resource.data.keys().hasOnly(['name', 'relationship', 'email', 'phone', 'photoUri', 'contactUid', 'status', 'invitationId', 'createdAt', 'updatedAt'])
+          && ((request.resource.data.status == 'pending'
+              && existsAfter(/databases/$(database)/documents/contactInvitations/$(request.resource.data.invitationId))
+              && getAfter(/databases/$(database)/documents/contactInvitations/$(request.resource.data.invitationId)).data.fromUid == uid
+              && getAfter(/databases/$(database)/documents/contactInvitations/$(request.resource.data.invitationId)).data.toUid == contactId
+              && getAfter(/databases/$(database)/documents/contactInvitations/$(request.resource.data.invitationId)).data.status == 'pending')
+            || (request.resource.data.status == 'accepted'
+              && existsAfter(/databases/$(database)/documents/contactInvitations/$(request.resource.data.invitationId))
+              && getAfter(/databases/$(database)/documents/contactInvitations/$(request.resource.data.invitationId)).data.fromUid == contactId
+              && getAfter(/databases/$(database)/documents/contactInvitations/$(request.resource.data.invitationId)).data.toUid == uid
+              && getAfter(/databases/$(database)/documents/contactInvitations/$(request.resource.data.invitationId)).data.status == 'accepted'));
+        allow update: if isUser(uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && resource.data.status == 'pending' && request.resource.data.status == 'accepted'
+          && resource.data.contactUid == contactId
+          && exists(/databases/$(database)/documents/contactInvitations/$(resource.data.invitationId))
+          && get(/databases/$(database)/documents/contactInvitations/$(resource.data.invitationId)).data.fromUid == uid
+          && get(/databases/$(database)/documents/contactInvitations/$(resource.data.invitationId)).data.toUid == contactId
+          && get(/databases/$(database)/documents/contactInvitations/$(resource.data.invitationId)).data.status == 'accepted';
+        allow delete: if isUser(uid);
+      }
+
+      match /sosInbox/{alertId} {
+        allow read: if isUser(uid);
+        allow create: if signedIn()
+          && request.resource.data.ownerUid == request.auth.uid
+          && existsAfter(/databases/$(database)/documents/sosAlerts/$(alertId))
+          && getAfter(/databases/$(database)/documents/sosAlerts/$(alertId)).data.ownerUid == request.auth.uid
+          && uid in getAfter(/databases/$(database)/documents/sosAlerts/$(alertId)).data.sharedWithUids
+          && mutual(request.auth.uid, uid)
+          && request.resource.data.alertId == alertId;
+        allow update: if isUser(uid)
+          && resource.data.status == 'active'
+          && request.resource.data.status == 'acknowledged'
+          && request.resource.data.acknowledgedByUid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'acknowledgedByUid', 'acknowledgedAt']);
+        allow delete: if false;
+      }
+
+      match /settings/{settingsId} {
+        allow read: if isUser(uid) && settingsId == 'notifications';
+        allow create, update: if isUser(uid) && settingsId == 'notifications'
+          && request.resource.data.keys().hasOnly(['journeyUpdates', 'sosAlerts', 'updatedAt'])
+          && request.resource.data.get('journeyUpdates', false) is bool
+          && request.resource.data.get('sosAlerts', false) is bool;
+        allow delete: if false;
+      }
+    }
+
+    match /journeys/{journeyId} {
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.status == 'active'
+        && request.resource.data.keys().hasOnly(['ownerUid', 'ownerName', 'destination', 'destinationPlaceId', 'destinationLocation', 'sharedWithUids', 'status', 'sosActive', 'startedAt', 'updatedAt'])
+        && request.resource.data.destination is string
+        && request.resource.data.destinationLocation.latitude is number
+        && request.resource.data.destinationLocation.longitude is number
+        && request.resource.data.destinationLocation.latitude >= -90 && request.resource.data.destinationLocation.latitude <= 90
+        && request.resource.data.destinationLocation.longitude >= -180 && request.resource.data.destinationLocation.longitude <= 180
+        && validSharedList(request.resource.data.sharedWithUids);
+      allow read: if signedIn()
+        && (resource.data.ownerUid == request.auth.uid
+          || (resource.data.status == 'active'
+            && request.auth.uid in resource.data.sharedWithUids));
+      allow update: if signedIn() && (
+        (resource.data.ownerUid == request.auth.uid
+          && resource.data.status == 'active'
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'latestLocation', 'updatedAt', 'finishedAt', 'completionReason', 'sosActive', 'deviationAt', 'sosAcknowledgedByUids', 'sharedWithUids'])
+          && (request.resource.data.sharedWithUids == resource.data.sharedWithUids || validSharedList(request.resource.data.sharedWithUids))
+          && request.resource.data.status in ['active', 'completed']
+          && (!('latestLocation' in request.resource.data) || validLocation(request.resource.data.latestLocation)))
+        || (resource.data.ownerUid != request.auth.uid
+          && resource.data.status == 'active'
+          && request.auth.uid in resource.data.sharedWithUids
+          && mutual(resource.data.ownerUid, request.auth.uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sharedWithUids', 'updatedAt'])
+          && !(request.auth.uid in request.resource.data.sharedWithUids)
+          && request.resource.data.sharedWithUids.hasOnly(resource.data.sharedWithUids)
+          && resource.data.sharedWithUids.hasOnly(request.resource.data.sharedWithUids.concat([request.auth.uid])))
+        || (resource.data.status == 'active'
+          && request.auth.uid in resource.data.sharedWithUids
+          && mutual(resource.data.ownerUid, request.auth.uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sosAcknowledgedByUids', 'updatedAt'])
+          && request.auth.uid in request.resource.data.sosAcknowledgedByUids));
+      allow delete: if false;
+    }
+
+    match /contactInvitations/{invitationId} {
+      allow create: if signedIn()
+        && request.resource.data.fromUid == request.auth.uid
+        && request.resource.data.toUid is string
+        && request.resource.data.toUid != request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.keys().hasOnly(['fromUid', 'fromName', 'fromEmail', 'toUid', 'status', 'createdAt', 'updatedAt']);
+      allow read: if signedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow update: if signedIn()
+        && resource.data.toUid == request.auth.uid
+        && resource.data.status == 'pending'
+        && request.resource.data.status in ['accepted', 'declined']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if signedIn() && resource.data.fromUid == request.auth.uid && resource.data.status == 'pending';
+    }
+
+    match /journeyAlerts/{alertId} {
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.kind in ['arrived', 'deviation']
+        && exists(/databases/$(database)/documents/journeys/$(request.resource.data.journeyId))
+        && get(/databases/$(database)/documents/journeys/$(request.resource.data.journeyId)).data.ownerUid == request.auth.uid
+        && request.resource.data.sharedWithUids == get(/databases/$(database)/documents/journeys/$(request.resource.data.journeyId)).data.sharedWithUids;
+      allow read: if signedIn() && (resource.data.ownerUid == request.auth.uid || request.auth.uid in resource.data.sharedWithUids);
+      allow update, delete: if false;
+    }
+
+    match /sosAlerts/{alertId} {
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.status == 'active'
+        && validLocation(request.resource.data.location)
+        && validSharedList(request.resource.data.sharedWithUids)
+        && request.resource.data.keys().hasOnly(['ownerUid', 'ownerName', 'sharedWithUids', 'location', 'status', 'createdAt']);
+      allow read: if signedIn()
+        && (resource.data.ownerUid == request.auth.uid
+          || (request.auth.uid in resource.data.sharedWithUids && mutual(resource.data.ownerUid, request.auth.uid)));
+      allow update, delete: if false;
+    }
+  }
+}
